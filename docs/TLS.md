@@ -25,7 +25,7 @@ domobs tls --timeout 5s --json example.com:8443
 
 ## Probing Methodology
 
-`domobs tls` deliberately separates **what the server negotiates by default** from **what the server accepts when actively probed**. Between consecutive probe connections, `domobs` waits a polite `50ms` delay to avoid triggering aggressive rate limits on remote endpoints.
+`domobs tls` deliberately separates **what the server negotiates by default** from **what the server accepts when actively probed**. After the baseline handshake resolves and connects to the target endpoint, subsequent capability probes pin to that same resolved peer IP address and run with bounded concurrency (up to 4 concurrent connections with a polite `50ms` delay between probes) so results remain fast and consistent even against multi-IP or load-balanced endpoints.
 
 ### 1. Baseline Negotiated Handshake
 
@@ -122,12 +122,20 @@ Every capability probe produces one of three statuses:
 | `TLS_NO_PQ_KEX` | `info` | `confirmed` | No probed post-quantum key exchange groups were accepted (classical key exchange only) |
 | `TLS_INCONCLUSIVE_PROBES` | `info` | `inconclusive` | One or more version, group, or cipher probes were inconclusive |
 
-## Limitations
+## Output Layout
 
-{: .note }
-All active limitations are also emitted in the `limitations` field of both plain-text and JSON output.
+Human-readable output uses TTY-aware ANSI color (disable with `--no-color` or `NO_COLOR`) and presents aligned tables with status checkmarks (`✓`, `✗`, `?`) and concise section takeaways:
+
+- **Header**: Target address, pinned peer IP, and negotiated ALPN
+- **Negotiated**: Baseline protocol, cipher suite, key exchange group, and leaf certificate algorithm summary
+- **Protocols**: Supported/unsupported table for TLS 1.3 through TLS 1.0
+- **Key Exchange**: Supported/unsupported table for pure PQ, hybrid PQ, and classical groups
+- **Cipher Suites**: Supported (and any inconclusive) TLS 1.3 and TLS 1.2 cipher suites with AEAD, forward secrecy, CNSA 2.0, and weak/insecure indicators
+- **Findings**: Severity-badged findings (`[HIGH]`, `[MEDIUM]`, `[LOW]`, `[INFO]`) with remediation guidance
+
+## Limitations
 
 - **No SSLv2 or SSLv3 probing**: Go's `crypto/tls` does not implement SSL 2.0 or SSL 3.0.
 - **TLS 1.3 `CertificateVerify` signature scheme**: Go's `tls.ConnectionState` does not independently expose the handshake `CertificateVerify` signature scheme; `domobs` reports signature and public key algorithms from the X.509 certificate chain.
 - **Bounded TLS 1.2 cipher enumeration**: `domobs` probes six representative modern AEAD ECDHE suites plus a single grouped weak/deprecated suite probe rather than testing every IANA TLS 1.2 cipher suite individually.
-- **Load balancers and anycast**: Because multiple TCP connections are opened sequentially, endpoints behind heterogeneous load balancers or anycast nodes may exhibit mixed behavior if backend nodes are not identically configured.
+- **Load balancers and anycast**: Subsequent probes pin to the peer IP resolved during the baseline handshake to avoid DNS round-robin drift, though backend pools behind a single VIP or anycast address may still exhibit mixed behavior if nodes are not identically configured.

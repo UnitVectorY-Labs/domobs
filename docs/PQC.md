@@ -28,7 +28,7 @@ domobs pqc --offline --no-aia example.com
 
 Post-quantum readiness in TLS is not a single boolean. A server that negotiates `X25519MLKEM768` protects session confidentiality against **harvest-now-decrypt-later (HNDL)** attacks, but if its certificate chain still uses RSA or ECDSA, server authentication is **not** yet quantum-resistant.
 
-`domobs pqc` evaluates three dimensions independently:
+`domobs pqc` evaluates three dimensions independently and renders them in a **Post-Quantum Readiness** scorecard table (with TTY-aware color and `✓`/`~`/`✗` status symbols, disableable via `--no-color` or `NO_COLOR`), followed by the **CNSA 2.0 Assessment** table and **Findings**:
 
 ### 1. TLS Key Establishment (`key_establishment`)
 
@@ -44,14 +44,14 @@ Evaluates probed TLS key exchange groups and assigns one of five statuses:
 
 ### 2. TLS Server Authentication (`authentication`)
 
-Evaluates the leaf certificate's public key and signature algorithm to determine `quantum_resistant_auth` (`true` only when **both** the leaf public key and leaf signature use post-quantum algorithms).
+Evaluates the leaf certificate's public key and signature algorithm to determine `quantum_resistant` (`true` only when **both** the leaf public key and leaf signature use post-quantum algorithms).
 
 {: .note }
-Go's `crypto/tls.ConnectionState` does not independently expose the TLS 1.3 `CertificateVerify` handshake signature scheme. `domobs` reports this limitation explicitly in `authentication.handshake_signature_note` and derives authentication readiness from the observed X.509 leaf certificate.
+Go's `crypto/tls.ConnectionState` does not independently expose the TLS 1.3 `CertificateVerify` handshake signature scheme. `domobs` therefore derives server authentication readiness from the observed X.509 leaf certificate public key and signature algorithms.
 
 ### 3. X.509 Certificate Chain (`certificate_chain`)
 
-Evaluates the leaf certificate plus unique intermediate and root CA certificates from the primary reconstructed path and presented chain, assigning an `overall_status`:
+Evaluates the leaf certificate plus unique intermediate and root CA certificates from the primary reconstructed path and presented chain, assigning a `status`:
 
 | Status | Meaning |
 |---|---|
@@ -83,19 +83,19 @@ Evaluates the leaf certificate plus unique intermediate and root CA certificates
 
 ### Evaluated Criteria
 
-| Criterion ID | Name | Requirement | `meets` | `partially_meets` | `does_not_meet` |
+| Criterion ID | Name | Requirement | `meets` (`✓ Meets`) | `partially_meets` (`~ Partial`) | `does_not_meet` (`✗ Fail`) |
 |---|---|---|---|---|---|
-| `cnsa2_tls_version` | TLS Protocol Version | TLS 1.3 (RFC 8446) | TLS 1.3 supported exclusively (no TLS 1.2 or earlier accepted) | TLS 1.3 supported alongside legacy versions (or legacy probes inconclusive) | TLS 1.3 unsupported |
-| `cnsa2_symmetric_cipher` | TLS 1.3 Symmetric Cipher Suite | `TLS_AES_256_GCM_SHA384` | `TLS_AES_256_GCM_SHA384` supported exclusively | `TLS_AES_256_GCM_SHA384` supported alongside other TLS 1.3 suites (or other probes inconclusive) | TLS 1.3 unsupported or `TLS_AES_256_GCM_SHA384` rejected |
-| `cnsa2_key_exchange` | TLS Key Exchange | `ML-KEM-1024` (FIPS 203 Category 5) | `ML-KEM-1024` supported exclusively | `ML-KEM-1024` supported alongside non-CNSA-2.0 groups | `ML-KEM-1024` unsupported (including when only `X25519MLKEM768` or other hybrids are supported) |
-| `cnsa2_leaf_signature` | Leaf Certificate Key & Signature | `ML-DSA-87` (FIPS 204 Category 5) | Both leaf public key and leaf signature use `ML-DSA-87` | Only one of leaf public key or signature uses `ML-DSA-87` | Neither uses `ML-DSA-87` |
-| `cnsa2_chain_signatures` | CA Certificate Chain Signatures | Intermediate and root CAs using `ML-DSA-87` | All observed intermediate and root CA certificates use `ML-DSA-87` | Some observed CA certificates use `ML-DSA-87` | No observed CA certificates use `ML-DSA-87` |
+| `cnsa2_tls_version` | Protocol | `TLS 1.3` | TLS 1.3 supported exclusively (no TLS 1.2 or earlier accepted) | TLS 1.3 supported alongside legacy versions (or legacy probes inconclusive) | TLS 1.3 unsupported |
+| `cnsa2_symmetric_cipher` | Symmetric Cipher | `TLS_AES_256_GCM_SHA384` | `TLS_AES_256_GCM_SHA384` supported exclusively | `TLS_AES_256_GCM_SHA384` supported alongside other TLS 1.3 suites (or other probes inconclusive) | TLS 1.3 unsupported or `TLS_AES_256_GCM_SHA384` rejected |
+| `cnsa2_key_exchange` | Key Exchange | `ML-KEM-1024` | `ML-KEM-1024` supported exclusively | `ML-KEM-1024` supported alongside non-CNSA-2.0 groups | `ML-KEM-1024` unsupported (including when only `X25519MLKEM768` or other hybrids are supported) |
+| `cnsa2_leaf_signature` | Leaf Certificate | `ML-DSA-87` | Both leaf public key and leaf signature use `ML-DSA-87` | Only one of leaf public key or signature uses `ML-DSA-87` | Neither uses `ML-DSA-87` |
+| `cnsa2_chain_signatures` | CA Chain | `ML-DSA-87` | All observed intermediate and root CA certificates use `ML-DSA-87` | Some observed CA certificates use `ML-DSA-87` | No observed CA certificates use `ML-DSA-87` |
 
-When an underlying probe is inconclusive or no certificates were observed, the affected criterion is assigned `unable_to_determine` (the schema also defines `not_applicable`).
+When an underlying probe is inconclusive or no certificates were observed, the affected criterion is assigned `unable_to_determine` (`? Unknown`; the schema also defines `not_applicable` / `- N/A`).
 
-### Explicit Assumptions
+### Evaluation Assumptions
 
-The `cnsa2.assumptions` list documents the technical assumptions applied:
+The CNSA 2.0 assessment applies the following technical assumptions:
 
 1. Evaluation is strictly limited to remotely observable TLS handshake parameters and X.509 certificate metadata.
 2. Hybrid ML-KEM-768 key exchange groups (such as `X25519MLKEM768`) do **not** satisfy strict CNSA 2.0 Category 5 (`ML-KEM-1024`) requirements.

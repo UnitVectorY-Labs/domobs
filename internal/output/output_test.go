@@ -45,25 +45,18 @@ func sampleTLSReport() *tlsanalysis.Report {
 		Versions: []tlsprobe.VersionProbe{
 			{Version: "TLS 1.3", VersionID: tls.VersionTLS13, Status: model.ProbeSupported, Negotiated: true},
 			{Version: "TLS 1.2", VersionID: tls.VersionTLS12, Status: model.ProbeSupported},
+			{Version: "TLS 1.1", VersionID: tls.VersionTLS11, Status: model.ProbeUnsupported, Deprecated: true},
+			{Version: "TLS 1.0", VersionID: tls.VersionTLS10, Status: model.ProbeUnsupported, Deprecated: true, Insecure: true},
 		},
 		KeyExchangeGroups: []tlsprobe.GroupProbe{
 			{ID: uint16(tls.X25519MLKEM768), Name: "X25519MLKEM768", Category: cryptoalg.CategoryHybridPQ, PostQuantum: true, Status: model.ProbeSupported, Negotiated: true},
+			{ID: uint16(tls.MLKEM1024), Name: "MLKEM1024", Category: cryptoalg.CategoryPurePQ, PostQuantum: true, CNSA2Approved: true, Status: model.ProbeUnsupported},
 			{ID: uint16(tls.X25519), Name: "X25519", Category: cryptoalg.CategoryClassical, Status: model.ProbeSupported},
 		},
 		CipherSuites: []tlsprobe.CipherProbe{
 			{ID: tls.TLS_AES_256_GCM_SHA384, Name: "TLS_AES_256_GCM_SHA384", TLSVersion: "TLS 1.3", AEAD: true, ForwardSecrecy: true, CNSA2Approved: true, Status: model.ProbeSupported, Negotiated: true},
-		},
-		CertificateAlgorithms: []tlsprobe.CertSigSummary{
-			{
-				Position:            0,
-				Role:                "leaf",
-				Subject:             "CN=example.com",
-				PublicKeyAlgorithm:  "ECDSA",
-				PublicKeyParameters: "P-256",
-				PublicKeyCategory:   cryptoalg.CategoryClassical,
-				SignatureAlgorithm:  "ECDSA-SHA256",
-				SignatureCategory:   cryptoalg.CategoryClassical,
-			},
+			{ID: tls.TLS_AES_128_GCM_SHA256, Name: "TLS_AES_128_GCM_SHA256", TLSVersion: "TLS 1.3", AEAD: true, ForwardSecrecy: true, Status: model.ProbeSupported},
+			{ID: tls.TLS_RSA_WITH_AES_128_CBC_SHA, Name: "TLS_RSA_WITH_AES_128_CBC_SHA", TLSVersion: "TLS 1.2", Weak: true, Status: model.ProbeUnsupported},
 		},
 		Findings: []model.Finding{
 			{
@@ -75,8 +68,8 @@ func sampleTLSReport() *tlsanalysis.Report {
 				Evidence:    []string{"X25519MLKEM768"},
 			},
 		},
-		ConnectionCount: 5,
-		Limitations:     []string{"Sample limitation"},
+		ConnectionCount: 14,
+		Limitations:     []string{"Go crypto/tls ConnectionState does not expose handshake signature"},
 	}
 }
 
@@ -91,8 +84,9 @@ func sampleCertReport() *certanalysis.Report {
 		Subject:               "CN=example.com",
 		SubjectCN:             "example.com",
 		Issuer:                "CN=Test Interm CA",
+		IssuerCN:              "Test Interm CA",
 		SerialNumber:          "01:02",
-		SANs:                  []string{"DNS:example.com"},
+		SANs:                  []string{"DNS:example.com", "DNS:www.example.com"},
 		NotBefore:             now.Add(-24 * time.Hour),
 		NotAfter:              now.Add(60 * 24 * time.Hour),
 		ValidityStatus:        "valid",
@@ -112,13 +106,45 @@ func sampleCertReport() *certanalysis.Report {
 		ExtKeyUsage:           []string{"ServerAuth"},
 		PEM:                   "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
 	}
+	interm := &certutil.CertRecord{
+		Position:              1,
+		Role:                  "intermediate",
+		Source:                "server-presented",
+		Subject:               "CN=Test Interm CA",
+		SubjectCN:             "Test Interm CA",
+		Issuer:                "CN=Test Root CA",
+		IssuerCN:              "Test Root CA",
+		NotBefore:             now.Add(-365 * 24 * time.Hour),
+		NotAfter:              now.Add(365 * 24 * time.Hour),
+		ValidityStatus:        "valid",
+		DaysUntilExpiry:       365,
+		PublicKeyAlgorithm:    "RSA",
+		PublicKeyBits:         2048,
+		PublicKeyCategory:     cryptoalg.CategoryClassical,
+		SignatureAlgorithm:    "SHA256-RSA",
+		SignatureCategory:     cryptoalg.CategoryClassical,
+		SHA256Fingerprint:     "CC:DD",
+		SHA256Hex:             "ccdd",
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	root := &certutil.CertRecord{
+		Role:              "root",
+		Source:            "mozilla-root",
+		TrustedAnchor:     true,
+		Subject:           "CN=Test Root CA",
+		SubjectCN:         "Test Root CA",
+		Issuer:            "CN=Test Root CA",
+		IssuerCN:          "Test Root CA",
+		SHA256Fingerprint: "EE:FF",
+	}
 	return &certanalysis.Report{
 		ObservationMeta: model.ObservationMeta{
 			ObservationType: "cert",
 			ObservedAt:      now,
 			Target:          tgt,
 		},
-		PresentedChain: []*certutil.CertRecord{leaf},
+		PresentedChain: []*certutil.CertRecord{leaf, interm},
 		ReconstructedPaths: []certanalysis.ReconstructedPath{
 			{
 				PathIndex:        0,
@@ -127,6 +153,8 @@ func sampleCertReport() *certanalysis.Report {
 				TrustedBySystem:  true,
 				Certificates: []certanalysis.ChainNode{
 					{CertRecord: leaf, InPresentedChain: true},
+					{CertRecord: interm, InPresentedChain: true},
+					{CertRecord: root, InPresentedChain: false},
 				},
 			},
 		},
@@ -140,7 +168,7 @@ func sampleCertReport() *certanalysis.Report {
 		BundleSources: []certbundle.SourceStatus{
 			{Name: certbundle.SourceMozillaRoots, Cached: true, LoadedCount: 150, LastUpdated: now},
 		},
-		Limitations: []string{},
+		Limitations: []string{"Sample internal limitation"},
 	}
 }
 
@@ -154,18 +182,20 @@ func samplePQCReport() *pqcanalysis.Report {
 			Target:          tgt,
 		},
 		KeyEstablishment: pqcanalysis.KeyEstablishmentAssessment{
-			Status:            "hybrid_pq",
-			NegotiatedGroup:   "X25519MLKEM768",
-			SupportedHybridPQ: []string{"X25519MLKEM768"},
-			Summary:           "Hybrid PQ supported.",
+			Status:             "hybrid_pq",
+			NegotiatedGroup:    "X25519MLKEM768",
+			NegotiatedCategory: cryptoalg.CategoryHybridPQ,
+			SupportedHybridPQ:  []string{"X25519MLKEM768"},
+			Summary:            "Hybrid PQ supported.",
 		},
 		Authentication: pqcanalysis.AuthenticationAssessment{
-			LeafPublicKey:         "ECDSA (P-256)",
-			LeafPublicKeyCategory: cryptoalg.CategoryClassical,
-			LeafSignature:         "ECDSA-SHA256",
-			LeafSignatureCategory: cryptoalg.CategoryClassical,
-			QuantumResistantAuth:  false,
-			Summary:               "Classical leaf auth.",
+			HandshakeSignatureNote: "Go crypto/tls does not expose handshake signature",
+			LeafPublicKey:          "ECDSA (P-256)",
+			LeafPublicKeyCategory:  cryptoalg.CategoryClassical,
+			LeafSignature:          "ECDSA-SHA256",
+			LeafSignatureCategory:  cryptoalg.CategoryClassical,
+			QuantumResistantAuth:   false,
+			Summary:                "Classical leaf auth.",
 		},
 		CertificateChain: pqcanalysis.CertChainPQCAssessment{
 			OverallStatus: "classical_only",
@@ -182,132 +212,292 @@ func samplePQCReport() *pqcanalysis.Report {
 			PolicyDate:       pqcanalysis.CNSA2PolicyDate,
 			ProfileReference: pqcanalysis.CNSA2ProfileReference,
 			Disclaimer:       pqcanalysis.CNSA2Disclaimer,
+			Assumptions:      []string{"Internal assumption"},
 			Criteria: []pqcanalysis.CNSA2Criterion{
 				{
 					ID:          "cnsa2_tls_version",
-					Name:        "TLS Protocol Version",
+					Name:        "TLS Protocol",
 					Requirement: "TLS 1.3",
 					Status:      model.CriterionMeets,
 					Observed:    "TLS 1.3",
-					Explanation: "TLS 1.3 only.",
+					Explanation: "TLS 1.3 supported.",
+				},
+				{
+					ID:          "cnsa2_kex",
+					Name:        "Key Exchange",
+					Requirement: "ML-KEM-1024",
+					Status:      model.CriterionPartiallyMeets,
+					Observed:    "X25519MLKEM768 (hybrid)",
+					Explanation: "Hybrid ML-KEM-768 observed.",
+				},
+				{
+					ID:          "cnsa2_auth",
+					Name:        "Server Auth",
+					Requirement: "ML-DSA-87",
+					Status:      model.CriterionDoesNotMeet,
+					Observed:    "ECDSA (P-256)",
+					Explanation: "Classical certificate.",
 				},
 			},
 		},
-		Findings: []model.Finding{},
+		Findings:    []model.Finding{},
+		Limitations: []string{"Internal limitation"},
 	}
 }
 
-func TestWriteJSONRoundTrip(t *testing.T) {
-	tests := []struct {
-		name         string
-		report       any
-		wantObsType  string
-		requiredKeys []string
-	}{
-		{
-			name:         "tls report JSON",
-			report:       sampleTLSReport(),
-			wantObsType:  "tls",
-			requiredKeys: []string{"observation_type", "observed_at", "target", "negotiated", "capabilities", "versions", "key_exchange_groups", "cipher_suites", "findings"},
-		},
-		{
-			name:         "cert report JSON",
-			report:       sampleCertReport(),
-			wantObsType:  "cert",
-			requiredKeys: []string{"observation_type", "observed_at", "target", "presented_chain", "reconstructed_paths", "trust", "findings"},
-		},
-		{
-			name:         "pqc report JSON",
-			report:       samplePQCReport(),
-			wantObsType:  "pqc",
-			requiredKeys: []string{"observation_type", "observed_at", "target", "key_establishment", "authentication", "certificate_chain", "cnsa2", "findings"},
-		},
+func TestShouldColorWriter(t *testing.T) {
+	var buf bytes.Buffer
+	if ShouldColorWriter(&buf) {
+		t.Error("ShouldColorWriter(bytes.Buffer) = true, want false")
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			if err := WriteJSON(&buf, tc.report); err != nil {
-				t.Fatalf("WriteJSON error: %v", err)
-			}
-			var raw map[string]any
-			if err := json.Unmarshal(buf.Bytes(), &raw); err != nil {
-				t.Fatalf("json.Unmarshal failed: %v\noutput:\n%s", err, buf.String())
-			}
-			if raw["observation_type"] != tc.wantObsType {
-				t.Errorf("observation_type = %v, want %q", raw["observation_type"], tc.wantObsType)
-			}
-			for _, k := range tc.requiredKeys {
-				if _, ok := raw[k]; !ok {
-					t.Errorf("missing required JSON key %q", k)
-				}
-			}
-		})
+	t.Setenv("NO_COLOR", "")
+	if ShouldColorWriter(&buf) {
+		t.Error("ShouldColorWriter with NO_COLOR set = true, want false")
 	}
 }
 
-func TestHumanFormattersNoANSI(t *testing.T) {
-	t.Run("FormatTLS", func(t *testing.T) {
+func TestTableAlignmentIgnoresANSI(t *testing.T) {
+	plain := NewTable(Palette{Enabled: false}, "COL1", "COL2", "COL3")
+	plain.AddRow("TLS 1.3", Palette{Enabled: false}.Status("supported"), "default")
+	plain.AddRow("TLS 1.0", Palette{Enabled: false}.Status("unsupported"), "deprecated")
+
+	colored := NewTable(Palette{Enabled: true}, "COL1", "COL2", "COL3")
+	colored.AddRow("TLS 1.3", Palette{Enabled: true}.Status("supported"), Palette{Enabled: true}.Cyan("default"))
+	colored.AddRow("TLS 1.0", Palette{Enabled: true}.Status("unsupported"), Palette{Enabled: true}.Dim("deprecated"))
+
+	var plainBuf, colorBuf bytes.Buffer
+	if err := plain.Render(&plainBuf); err != nil {
+		t.Fatalf("plain.Render: %v", err)
+	}
+	if err := colored.Render(&colorBuf); err != nil {
+		t.Fatalf("colored.Render: %v", err)
+	}
+
+	if !strings.Contains(colorBuf.String(), "\x1b[") {
+		t.Error("expected ANSI escape codes in colored table")
+	}
+	if StripANSI(colorBuf.String()) != plainBuf.String() {
+		t.Errorf("StripANSI(colored) != plain\n--- stripped ---\n%s\n--- plain ---\n%s", StripANSI(colorBuf.String()), plainBuf.String())
+	}
+}
+
+func TestStreamlinedJSON(t *testing.T) {
+	t.Run("WriteTLSJSON", func(t *testing.T) {
 		var buf bytes.Buffer
-		if err := FormatTLS(&buf, sampleTLSReport()); err != nil {
-			t.Fatalf("FormatTLS error: %v", err)
+		if err := WriteTLSJSON(&buf, sampleTLSReport()); err != nil {
+			t.Fatalf("WriteTLSJSON error: %v", err)
 		}
-		out := buf.String()
-		if strings.Contains(out, "\x1b[") {
-			t.Error("FormatTLS output contains ANSI escape sequences")
+		var raw map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &raw); err != nil {
+			t.Fatalf("json.Unmarshal: %v\n%s", err, buf.String())
 		}
-		for _, want := range []string{"TLS Observation Report", "example.com:443", "X25519MLKEM768", "TLS_AES_256_GCM_SHA384", "TLS_PQ_KEX_SUPPORTED"} {
-			if !strings.Contains(out, want) {
-				t.Errorf("FormatTLS missing %q", want)
+		if raw["type"] != "tls" {
+			t.Errorf("type = %v, want tls", raw["type"])
+		}
+		for _, want := range []string{"type", "observed_at", "target", "negotiated", "protocols", "key_exchange", "cipher_suites", "findings"} {
+			if _, ok := raw[want]; !ok {
+				t.Errorf("missing key %q", want)
+			}
+		}
+		for _, forbidden := range []string{"connection_count", "limitations", "observation_type"} {
+			if _, ok := raw[forbidden]; ok {
+				t.Errorf("unexpected leaked internal key %q in TLS JSON", forbidden)
+			}
+		}
+		// Unsupported cipher suite must be omitted from cipher_suites.
+		ciphers := raw["cipher_suites"].([]any)
+		if len(ciphers) != 2 {
+			t.Errorf("cipher_suites len = %d, want 2 (unsupported suites should be omitted)", len(ciphers))
+		}
+		// Finding should not leak status:"confirmed".
+		findings := raw["findings"].([]any)
+		f0 := findings[0].(map[string]any)
+		if _, ok := f0["status"]; ok {
+			t.Errorf("unexpected finding status field in streamlined JSON: %v", f0)
+		}
+	})
+
+	t.Run("WriteCertJSON", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := WriteCertJSON(&buf, sampleCertReport()); err != nil {
+			t.Fatalf("WriteCertJSON error: %v", err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &raw); err != nil {
+			t.Fatalf("json.Unmarshal: %v\n%s", err, buf.String())
+		}
+		if raw["type"] != "cert" {
+			t.Errorf("type = %v, want cert", raw["type"])
+		}
+		for _, want := range []string{"type", "observed_at", "target", "trust", "presented_chain", "reconstructed_paths", "findings"} {
+			if _, ok := raw[want]; !ok {
+				t.Errorf("missing key %q", want)
+			}
+		}
+		for _, forbidden := range []string{"bundle_sources", "limitations", "observation_type"} {
+			if _, ok := raw[forbidden]; ok {
+				t.Errorf("unexpected leaked internal key %q in Cert JSON", forbidden)
+			}
+		}
+		chain := raw["presented_chain"].([]any)
+		leaf := chain[0].(map[string]any)
+		if !strings.Contains(leaf["pem"].(string), "BEGIN CERTIFICATE") {
+			t.Errorf("expected PEM preserved when present on CertRecord")
+		}
+	})
+
+	t.Run("WritePQCJSON", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := WritePQCJSON(&buf, samplePQCReport()); err != nil {
+			t.Fatalf("WritePQCJSON error: %v", err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &raw); err != nil {
+			t.Fatalf("json.Unmarshal: %v\n%s", err, buf.String())
+		}
+		if raw["type"] != "pqc" {
+			t.Errorf("type = %v, want pqc", raw["type"])
+		}
+		for _, want := range []string{"type", "observed_at", "target", "key_establishment", "authentication", "certificate_chain", "cnsa_2_0", "findings"} {
+			if _, ok := raw[want]; !ok {
+				t.Errorf("missing key %q", want)
+			}
+		}
+		for _, forbidden := range []string{"limitations", "observation_type"} {
+			if _, ok := raw[forbidden]; ok {
+				t.Errorf("unexpected leaked internal key %q in PQC JSON", forbidden)
+			}
+		}
+		auth := raw["authentication"].(map[string]any)
+		if _, ok := auth["handshake_signature_note"]; ok {
+			t.Errorf("unexpected handshake_signature_note in PQC JSON")
+		}
+		cnsa := raw["cnsa_2_0"].(map[string]any)
+		if _, ok := cnsa["assumptions"]; ok {
+			t.Errorf("unexpected assumptions in PQC JSON")
+		}
+	})
+}
+
+func TestHumanFormatters(t *testing.T) {
+	t.Run("FormatTLS plain and colored match when stripped", func(t *testing.T) {
+		var plainBuf, colorBuf bytes.Buffer
+		if err := FormatTLS(&plainBuf, sampleTLSReport(), Options{Color: false}); err != nil {
+			t.Fatalf("FormatTLS plain error: %v", err)
+		}
+		if err := FormatTLS(&colorBuf, sampleTLSReport(), Options{Color: true}); err != nil {
+			t.Fatalf("FormatTLS color error: %v", err)
+		}
+		plain := plainBuf.String()
+		colored := colorBuf.String()
+
+		if strings.Contains(plain, "\x1b[") {
+			t.Error("FormatTLS(Color=false) contains ANSI escape sequences")
+		}
+		if !strings.Contains(colored, "\x1b[") {
+			t.Error("FormatTLS(Color=true) missing ANSI escape sequences")
+		}
+		if StripANSI(colored) != plain {
+			t.Errorf("StripANSI(colored) != plain for FormatTLS")
+		}
+		for _, want := range []string{
+			"domobs tls", "example.com:443", "192.0.2.1", "alpn: h2",
+			"Negotiated", "Protocols", "Key Exchange", "Cipher Suites", "Findings",
+			"X25519MLKEM768", "TLS_AES_256_GCM_SHA384", "[INFO]",
+		} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("FormatTLS missing %q\noutput:\n%s", want, plain)
+			}
+		}
+		for _, forbidden := range []string{"Connections:", "Limitations", "ConnectionState", "TLS_RSA_WITH_AES_128_CBC_SHA"} {
+			if strings.Contains(plain, forbidden) {
+				t.Errorf("FormatTLS should not contain %q\noutput:\n%s", forbidden, plain)
 			}
 		}
 	})
 
-	t.Run("FormatCert without PEM", func(t *testing.T) {
+	t.Run("FormatCert without and with PEM", func(t *testing.T) {
+		var plainBuf, colorBuf, pemBuf bytes.Buffer
+		if err := FormatCert(&plainBuf, sampleCertReport(), Options{Color: false, ShowPEM: false}); err != nil {
+			t.Fatalf("FormatCert plain error: %v", err)
+		}
+		if err := FormatCert(&colorBuf, sampleCertReport(), Options{Color: true, ShowPEM: false}); err != nil {
+			t.Fatalf("FormatCert color error: %v", err)
+		}
+		if err := FormatCert(&pemBuf, sampleCertReport(), Options{Color: false, ShowPEM: true}); err != nil {
+			t.Fatalf("FormatCert PEM error: %v", err)
+		}
+
+		plain := plainBuf.String()
+		if strings.Contains(plain, "\x1b[") {
+			t.Error("FormatCert(Color=false) contains ANSI escape sequences")
+		}
+		if StripANSI(colorBuf.String()) != plain {
+			t.Error("StripANSI(colored) != plain for FormatCert")
+		}
+		if strings.Contains(plain, "BEGIN CERTIFICATE") {
+			t.Error("FormatCert(ShowPEM=false) should not include PEM block")
+		}
+		if !strings.Contains(pemBuf.String(), "-----BEGIN CERTIFICATE-----") {
+			t.Error("FormatCert(ShowPEM=true) expected PEM block")
+		}
+		for _, want := range []string{
+			"domobs cert", "Trust", "Valid ✓", "Hostname ✓", "Mozilla ✓", "System ✓", "Presented Chain ✓",
+			"Presented Chain", "Reconstructed Paths", "Path 1", "No certificate issues found.",
+		} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("FormatCert missing %q\noutput:\n%s", want, plain)
+			}
+		}
+		for _, forbidden := range []string{"Bundle Sources", "Limitations"} {
+			if strings.Contains(plain, forbidden) {
+				t.Errorf("FormatCert should not contain %q when no bundle errors", forbidden)
+			}
+		}
+	})
+
+	t.Run("FormatCert shows warning only when bundle source fails", func(t *testing.T) {
+		rep := sampleCertReport()
+		rep.BundleSources = append(rep.BundleSources, certbundle.SourceStatus{
+			Name:  certbundle.SourceCCADBIntermediates,
+			Error: "offline cache miss",
+		})
 		var buf bytes.Buffer
-		if err := FormatCert(&buf, sampleCertReport(), false); err != nil {
+		if err := FormatCert(&buf, rep, Options{}); err != nil {
 			t.Fatalf("FormatCert error: %v", err)
 		}
-		out := buf.String()
-		if strings.Contains(out, "\x1b[") {
-			t.Error("FormatCert output contains ANSI escape sequences")
+		if !strings.Contains(buf.String(), "Bundle source warning:") {
+			t.Errorf("expected bundle source warning in output:\n%s", buf.String())
 		}
-		if strings.Contains(out, "BEGIN CERTIFICATE") {
-			t.Error("FormatCert(showPEM=false) should not include PEM block")
+	})
+
+	t.Run("FormatPQC plain and colored match when stripped", func(t *testing.T) {
+		var plainBuf, colorBuf bytes.Buffer
+		if err := FormatPQC(&plainBuf, samplePQCReport(), Options{Color: false}); err != nil {
+			t.Fatalf("FormatPQC plain error: %v", err)
 		}
-		for _, want := range []string{"Certificate Chain Observation Report", "1. Presented Certificate Chain", "2. Reconstructed Certificate Chains", "3. Certificate Findings"} {
-			if !strings.Contains(out, want) {
-				t.Errorf("FormatCert missing %q", want)
+		if err := FormatPQC(&colorBuf, samplePQCReport(), Options{Color: true}); err != nil {
+			t.Fatalf("FormatPQC color error: %v", err)
+		}
+		plain := plainBuf.String()
+		if strings.Contains(plain, "\x1b[") {
+			t.Error("FormatPQC(Color=false) contains ANSI escape sequences")
+		}
+		if StripANSI(colorBuf.String()) != plain {
+			t.Error("StripANSI(colored) != plain for FormatPQC")
+		}
+		for _, want := range []string{
+			"domobs pqc", "Post-Quantum Readiness", "Key Establishment", "Authentication", "Certificate Chain",
+			"CNSA 2.0 Assessment", "✓ Meets", "~ Partial", "✗ Fail", "NSA CNSA 2.0 (FAQ v2.2)", "Findings",
+		} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("FormatPQC missing %q\noutput:\n%s", want, plain)
 			}
 		}
-	})
-
-	t.Run("FormatCert with PEM", func(t *testing.T) {
-		var buf bytes.Buffer
-		if err := FormatCert(&buf, sampleCertReport(), true); err != nil {
-			t.Fatalf("FormatCert(showPEM=true) error: %v", err)
-		}
-		out := buf.String()
-		if strings.Contains(out, "\x1b[") {
-			t.Error("FormatCert output contains ANSI escape sequences")
-		}
-		if !strings.Contains(out, "-----BEGIN CERTIFICATE-----") {
-			t.Error("FormatCert(showPEM=true) expected PEM block in output")
-		}
-	})
-
-	t.Run("FormatPQC", func(t *testing.T) {
-		var buf bytes.Buffer
-		if err := FormatPQC(&buf, samplePQCReport()); err != nil {
-			t.Fatalf("FormatPQC error: %v", err)
-		}
-		out := buf.String()
-		if strings.Contains(out, "\x1b[") {
-			t.Error("FormatPQC output contains ANSI escape sequences")
-		}
-		for _, want := range []string{"Post-Quantum Cryptography & CNSA 2.0 Readiness Report", "X25519MLKEM768", "[MEETS]", "cnsa2_tls_version"} {
-			if !strings.Contains(out, want) {
-				t.Errorf("FormatPQC missing %q", want)
+		for _, forbidden := range []string{"Limitations", "crypto/tls"} {
+			if strings.Contains(plain, forbidden) {
+				t.Errorf("FormatPQC should not contain %q\noutput:\n%s", forbidden, plain)
 			}
 		}
 	})

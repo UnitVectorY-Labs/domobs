@@ -86,9 +86,9 @@ func TestCLIVersionHelpAndExitCodes(t *testing.T) {
 		{name: "--version flag", args: []string{"--version"}, wantCode: exitOK, wantStdout: "domobs version"},
 		{name: "-v flag", args: []string{"-v"}, wantCode: exitOK, wantStdout: "domobs version"},
 		{name: "help root", args: []string{"help"}, wantCode: exitOK, wantStdout: "Usage: domobs"},
-		{name: "help tls", args: []string{"help", "tls"}, wantCode: exitOK, wantStdout: "Usage: domobs tls"},
-		{name: "help cert", args: []string{"help", "cert"}, wantCode: exitOK, wantStdout: "Usage: domobs cert"},
-		{name: "help pqc", args: []string{"help", "pqc"}, wantCode: exitOK, wantStdout: "Usage: domobs pqc"},
+		{name: "help tls", args: []string{"help", "tls"}, wantCode: exitOK, wantStdout: "--no-color"},
+		{name: "help cert", args: []string{"help", "cert"}, wantCode: exitOK, wantStdout: "--no-color"},
+		{name: "help pqc", args: []string{"help", "pqc"}, wantCode: exitOK, wantStdout: "--no-color"},
 		{name: "tls --help", args: []string{"tls", "--help"}, wantCode: exitOK, wantStderr: "Usage: domobs tls"},
 		{name: "cert --help", args: []string{"cert", "--help"}, wantCode: exitOK, wantStderr: "Usage: domobs cert"},
 		{name: "pqc --help", args: []string{"pqc", "--help"}, wantCode: exitOK, wantStderr: "Usage: domobs pqc"},
@@ -172,22 +172,25 @@ func TestEndToEndLocalTLSServer(t *testing.T) {
 
 	t.Run("tls human output", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		code := run([]string{"tls", "--timeout", "5s", addr}, &stdout, &stderr)
+		code := run([]string{"tls", "--no-color", "--timeout", "5s", addr}, &stdout, &stderr)
 		if code != exitOK {
 			t.Fatalf("tls failed: code=%d stderr=%q", code, stderr.String())
 		}
-		if !strings.Contains(stdout.String(), "TLS Observation Report") {
+		if !strings.Contains(stdout.String(), "domobs tls") || !strings.Contains(stdout.String(), "Protocols") {
 			t.Errorf("unexpected tls stdout: %q", stdout.String())
+		}
+		if strings.Contains(stdout.String(), "\x1b[") {
+			t.Errorf("unexpected ANSI escapes in --no-color output: %q", stdout.String())
 		}
 	})
 
 	t.Run("cert --offline human output", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		code := run([]string{"cert", "--offline", "--cache-dir", cacheDir, "--timeout", "5s", addr}, &stdout, &stderr)
+		code := run([]string{"cert", "--no-color", "--offline", "--cache-dir", cacheDir, "--timeout", "5s", addr}, &stdout, &stderr)
 		if code != exitOK {
 			t.Fatalf("cert failed: code=%d stderr=%q", code, stderr.String())
 		}
-		if !strings.Contains(stdout.String(), "Certificate Chain Observation Report") {
+		if !strings.Contains(stdout.String(), "domobs cert") || !strings.Contains(stdout.String(), "Presented Chain") {
 			t.Errorf("unexpected cert stdout: %q", stdout.String())
 		}
 	})
@@ -202,8 +205,8 @@ func TestEndToEndLocalTLSServer(t *testing.T) {
 		if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
 			t.Fatalf("pqc JSON unmarshal failed: %v\noutput:\n%s", err, stdout.String())
 		}
-		if parsed["observation_type"] != "pqc" {
-			t.Errorf("observation_type = %v, want pqc", parsed["observation_type"])
+		if parsed["type"] != "pqc" {
+			t.Errorf("type = %v, want pqc", parsed["type"])
 		}
 	})
 }

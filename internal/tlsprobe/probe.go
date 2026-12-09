@@ -10,7 +10,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,6 +28,8 @@ const (
 	DefaultTimeout = 10 * time.Second
 	// DefaultProbeDelay is the default polite delay between consecutive TLS probe connections.
 	DefaultProbeDelay = 50 * time.Millisecond
+	// maxProbeConcurrency bounds the number of concurrent TLS probe connections per Probe call.
+	maxProbeConcurrency = 4
 )
 
 // Options configures TLS probing behavior.
@@ -198,9 +203,9 @@ func FetchCertificates(ctx context.Context, tgt *target.Target, opts Options) (*
 	return negotiated, state.PeerCertificates, nil
 }
 
-// HandshakeSignatureLimitation documents that Go's crypto/tls does not
-// independently expose the TLS 1.3 CertificateVerify signature scheme.
-const HandshakeSignatureLimitation = "TLS 1.3 CertificateVerify handshake signature scheme is not independently exposed by Go crypto/tls ConnectionState; X.509 certificate public key and signature algorithms are directly observed from the certificate chain."
+// HandshakeSignatureLimitation documents that the TLS 1.3 CertificateVerify
+// handshake signature scheme is not independently reported alongside certificate chain algorithms.
+const HandshakeSignatureLimitation = "TLS 1.3 CertificateVerify handshake signature scheme is not independently reported; X.509 certificate public key and signature algorithms are observed directly from the certificate chain."
 
 // Probe performs a bounded set of TLS probes against tgt to determine negotiated
 // parameters, protocol version support, key exchange groups, cipher suites, and
@@ -215,15 +220,12 @@ func Probe(ctx context.Context, tgt *target.Target, opts Options) (*Result, erro
 	res := &Result{
 		Target:     tgt,
 		ObservedAt: now,
-		Limitations: []string{
-			"SSLv2 and SSLv3 are not probed by Go crypto/tls.",
-			HandshakeSignatureLimitation,
-			"TLS 1.2 cipher suite enumeration probes representative modern AEAD suites and a grouped weak/deprecated suite set rather than every IANA cipher suite.",
-		},
 	}
 
+	var connCount atomic.Int64
+
 	// Step 1: Baseline negotiated handshake.
-	res.ConnectionCount++
+	connCount.Add(1)
 	baselineState, peerIP, _, err := dialTLS(ctx, tgt.Address, baselineTLSConfig(tgt), opts)
 	if err != nil {
 		return nil, fmt.Errorf("baseline TLS handshake to %s failed: %w", tgt.Address, err)
@@ -234,11 +236,27 @@ func Probe(ctx context.Context, tgt *target.Target, opts Options) (*Result, erro
 	res.CertificateAlgorithms = extractCertSigSummaries(baselineState.PeerCertificates, now)
 
 	serverName := sniForTarget(tgt)
+	probeAddr := tgt.Address
+	if opts.DialContext == nil && peerIP != "" && tgt.Port > 0 {
+		probeAddr = net.JoinHostPort(peerIP, strconv.Itoa(tgt.Port))
+	}
 
-	// Step 2: Protocol version probes.
-	tls13Supported := false
-	tls12Supported := false
-	for _, ver := range probedVersions {
+	sem := make(chan struct{}, maxProbeConcurrency)
+	runBounded := func(wg *sync.WaitGroup, fn func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			fn()
+		}()
+	}
+
+	// Step 2: Protocol version probes (bounded concurrency, deterministic order).
+	res.Versions = make([]VersionProbe, len(probedVersions))
+	var versionWG sync.WaitGroup
+	for i, ver := range probedVersions {
+		i, ver := i, ver
 		vInfo := cryptoalg.ClassifyVersion(ver)
 		vp := VersionProbe{
 			Version:    vInfo.Name,
@@ -250,12 +268,16 @@ func Probe(ctx context.Context, tgt *target.Target, opts Options) (*Result, erro
 		if ver == baselineState.Version {
 			vp.Status = model.ProbeSupported
 			vp.Negotiated = true
-		} else {
+			res.Versions[i] = vp
+			continue
+		}
+
+		runBounded(&versionWG, func() {
 			if err := sleepDelay(ctx, opts.ProbeDelay); err != nil {
 				vp.Status = model.ProbeInconclusive
 				vp.Error = err.Error()
-				res.Versions = append(res.Versions, vp)
-				continue
+				res.Versions[i] = vp
+				return
 			}
 
 			cfg := &tls.Config{
@@ -270,8 +292,8 @@ func Probe(ctx context.Context, tgt *target.Target, opts Options) (*Result, erro
 				cfg.CipherSuites = allCipherSuiteIDsForVersion(ver)
 			}
 
-			res.ConnectionCount++
-			cs, _, dialFailed, probeErr := dialTLS(ctx, tgt.Address, cfg, opts)
+			connCount.Add(1)
+			cs, _, dialFailed, probeErr := dialTLS(ctx, probeAddr, cfg, opts)
 			if probeErr == nil && cs.Version == ver {
 				vp.Status = model.ProbeSupported
 			} else if probeErr == nil {
@@ -279,34 +301,51 @@ func Probe(ctx context.Context, tgt *target.Target, opts Options) (*Result, erro
 				vp.Error = fmt.Sprintf("server negotiated %s instead of %s", cryptoalg.ClassifyVersion(cs.Version).Name, vInfo.Name)
 			} else {
 				vp.Status = classifyHandshakeError(ctx, dialFailed, probeErr)
-				vp.Error = probeErr.Error()
+				vp.Error = formatProbeError(ctx, dialFailed, probeErr)
 			}
-		}
+			res.Versions[i] = vp
+		})
+	}
+	versionWG.Wait()
 
+	tls13Supported := false
+	tls12Supported := false
+	for _, vp := range res.Versions {
 		if vp.Status == model.ProbeSupported {
-			if ver == tls.VersionTLS13 {
+			if vp.VersionID == tls.VersionTLS13 {
 				tls13Supported = true
-			} else if ver == tls.VersionTLS12 {
+			} else if vp.VersionID == tls.VersionTLS12 {
 				tls12Supported = true
 			}
 		}
-		res.Versions = append(res.Versions, vp)
 	}
 
+	// Steps 3-5: Key exchange groups, TLS 1.3 cipher suites, and TLS 1.2 cipher suites
+	// run concurrently under the shared bounded worker semaphore while preserving
+	// deterministic output ordering.
+	var probeWG sync.WaitGroup
+
 	// Step 3: Key exchange group probes.
+	groupResults := make([]GroupProbe, len(pqGroups)+len(classicalGroups))
 	if tls13Supported {
 		allGroups := make([]tls.CurveID, 0, len(pqGroups)+len(classicalGroups))
 		allGroups = append(allGroups, pqGroups...)
 		allGroups = append(allGroups, classicalGroups...)
 
-		for _, group := range allGroups {
-			gp := probeGroup(ctx, tgt.Address, serverName, tls.VersionTLS13, group, baselineState, opts, &res.ConnectionCount)
-			res.KeyExchangeGroups = append(res.KeyExchangeGroups, gp)
+		for i, group := range allGroups {
+			i, group := i, group
+			if baselineState.Version == tls.VersionTLS13 && baselineState.CurveID == group {
+				groupResults[i] = probeGroup(ctx, probeAddr, serverName, tls.VersionTLS13, group, baselineState, opts, &connCount)
+				continue
+			}
+			runBounded(&probeWG, func() {
+				groupResults[i] = probeGroup(ctx, probeAddr, serverName, tls.VersionTLS13, group, baselineState, opts, &connCount)
+			})
 		}
 	} else {
-		for _, group := range pqGroups {
+		for i, group := range pqGroups {
 			gInfo := cryptoalg.ClassifyGroup(group)
-			res.KeyExchangeGroups = append(res.KeyExchangeGroups, GroupProbe{
+			groupResults[i] = GroupProbe{
 				ID:            gInfo.ID,
 				Name:          gInfo.Name,
 				IANAName:      gInfo.IANAName,
@@ -316,18 +355,25 @@ func Probe(ctx context.Context, tgt *target.Target, opts Options) (*Result, erro
 				CNSA2Approved: gInfo.CNSA2Approved,
 				Status:        model.ProbeUnsupported,
 				Error:         "TLS 1.3 is required for post-quantum key exchange",
-			})
+			}
 		}
 
 		if tls12Supported {
-			for _, group := range classicalGroups {
-				gp := probeGroup(ctx, tgt.Address, serverName, tls.VersionTLS12, group, baselineState, opts, &res.ConnectionCount)
-				res.KeyExchangeGroups = append(res.KeyExchangeGroups, gp)
+			for i, group := range classicalGroups {
+				idx := len(pqGroups) + i
+				group := group
+				if baselineState.Version == tls.VersionTLS12 && baselineState.CurveID == group {
+					groupResults[idx] = probeGroup(ctx, probeAddr, serverName, tls.VersionTLS12, group, baselineState, opts, &connCount)
+					continue
+				}
+				runBounded(&probeWG, func() {
+					groupResults[idx] = probeGroup(ctx, probeAddr, serverName, tls.VersionTLS12, group, baselineState, opts, &connCount)
+				})
 			}
 		} else {
-			for _, group := range classicalGroups {
+			for i, group := range classicalGroups {
 				gInfo := cryptoalg.ClassifyGroup(group)
-				res.KeyExchangeGroups = append(res.KeyExchangeGroups, GroupProbe{
+				groupResults[len(pqGroups)+i] = GroupProbe{
 					ID:            gInfo.ID,
 					Name:          gInfo.Name,
 					IANAName:      gInfo.IANAName,
@@ -337,40 +383,52 @@ func Probe(ctx context.Context, tgt *target.Target, opts Options) (*Result, erro
 					CNSA2Approved: gInfo.CNSA2Approved,
 					Status:        model.ProbeUnsupported,
 					Error:         "TLS 1.2 or TLS 1.3 is required for key exchange group probing",
-				})
+				}
 			}
 		}
 	}
 
 	// Step 4: TLS 1.3 cipher suite probing (raw minimal ClientHello).
+	var tls13Results []CipherProbe
 	if tls13Supported {
-		for _, suiteID := range tls13CipherSuites {
+		tls13Results = make([]CipherProbe, len(tls13CipherSuites))
+		for i, suiteID := range tls13CipherSuites {
+			i, suiteID := i, suiteID
 			cInfo := cryptoalg.ClassifyCipherSuite(suiteID)
 			cp := cipherProbeFromInfo(cInfo, "TLS 1.3")
 
 			if baselineState.Version == tls.VersionTLS13 && baselineState.CipherSuite == suiteID {
 				cp.Status = model.ProbeSupported
 				cp.Negotiated = true
-			} else {
+				tls13Results[i] = cp
+				continue
+			}
+
+			runBounded(&probeWG, func() {
 				if err := sleepDelay(ctx, opts.ProbeDelay); err != nil {
 					cp.Status = model.ProbeInconclusive
 					cp.Error = err.Error()
-					res.CipherSuites = append(res.CipherSuites, cp)
-					continue
+					tls13Results[i] = cp
+					return
 				}
-				res.ConnectionCount++
-				status, errMsg := probeTLS13CipherSuite(ctx, tgt.Address, serverName, suiteID, opts)
+				connCount.Add(1)
+				status, errMsg := probeTLS13CipherSuite(ctx, probeAddr, serverName, suiteID, opts)
 				cp.Status = status
 				cp.Error = errMsg
-			}
-			res.CipherSuites = append(res.CipherSuites, cp)
+				tls13Results[i] = cp
+			})
 		}
 	}
 
 	// Step 5: TLS 1.2 cipher suite probing.
+	var tls12ModernResults []CipherProbe
+	var baselineExtra *CipherProbe
+	var weakProbeResult *CipherProbe
 	if tls12Supported {
+		tls12ModernResults = make([]CipherProbe, len(tls12ModernCipherSuites))
 		baselineRecorded := false
-		for _, suiteID := range tls12ModernCipherSuites {
+		for i, suiteID := range tls12ModernCipherSuites {
+			i, suiteID := i, suiteID
 			cInfo := cryptoalg.ClassifyCipherSuite(suiteID)
 			cp := cipherProbeFromInfo(cInfo, "TLS 1.2")
 
@@ -378,12 +436,16 @@ func Probe(ctx context.Context, tgt *target.Target, opts Options) (*Result, erro
 				cp.Status = model.ProbeSupported
 				cp.Negotiated = true
 				baselineRecorded = true
-			} else {
+				tls12ModernResults[i] = cp
+				continue
+			}
+
+			runBounded(&probeWG, func() {
 				if err := sleepDelay(ctx, opts.ProbeDelay); err != nil {
 					cp.Status = model.ProbeInconclusive
 					cp.Error = err.Error()
-					res.CipherSuites = append(res.CipherSuites, cp)
-					continue
+					tls12ModernResults[i] = cp
+					return
 				}
 				cfg := &tls.Config{
 					ServerName:         serverName,
@@ -392,8 +454,8 @@ func Probe(ctx context.Context, tgt *target.Target, opts Options) (*Result, erro
 					MaxVersion:         tls.VersionTLS12,
 					CipherSuites:       []uint16{suiteID},
 				}
-				res.ConnectionCount++
-				cs, _, dialFailed, probeErr := dialTLS(ctx, tgt.Address, cfg, opts)
+				connCount.Add(1)
+				cs, _, dialFailed, probeErr := dialTLS(ctx, probeAddr, cfg, opts)
 				if probeErr == nil && cs.CipherSuite == suiteID {
 					cp.Status = model.ProbeSupported
 				} else if probeErr == nil {
@@ -401,10 +463,10 @@ func Probe(ctx context.Context, tgt *target.Target, opts Options) (*Result, erro
 					cp.Error = fmt.Sprintf("server selected %s instead of %s", tls.CipherSuiteName(cs.CipherSuite), cInfo.Name)
 				} else {
 					cp.Status = classifyHandshakeError(ctx, dialFailed, probeErr)
-					cp.Error = probeErr.Error()
+					cp.Error = formatProbeError(ctx, dialFailed, probeErr)
 				}
-			}
-			res.CipherSuites = append(res.CipherSuites, cp)
+				tls12ModernResults[i] = cp
+			})
 		}
 
 		// Ensure baseline TLS 1.2 suite is represented even if outside the modern 6 list.
@@ -414,7 +476,7 @@ func Probe(ctx context.Context, tgt *target.Target, opts Options) (*Result, erro
 			cp := cipherProbeFromInfo(cInfo, "TLS 1.2")
 			cp.Status = model.ProbeSupported
 			cp.Negotiated = true
-			res.CipherSuites = append(res.CipherSuites, cp)
+			baselineExtra = &cp
 			baselineWeak = cInfo.Weak || cInfo.Insecure
 		}
 
@@ -422,15 +484,18 @@ func Probe(ctx context.Context, tgt *target.Target, opts Options) (*Result, erro
 		if !baselineWeak {
 			weakSuites := weakCipherSuiteIDsForTLS12()
 			if len(weakSuites) > 0 {
-				if err := sleepDelay(ctx, opts.ProbeDelay); err != nil {
-					res.CipherSuites = append(res.CipherSuites, CipherProbe{
-						Name:       "Weak/Deprecated TLS 1.2 Suites (grouped)",
-						TLSVersion: "TLS 1.2",
-						Weak:       true,
-						Status:     model.ProbeInconclusive,
-						Error:      err.Error(),
-					})
-				} else {
+				runBounded(&probeWG, func() {
+					if err := sleepDelay(ctx, opts.ProbeDelay); err != nil {
+						cp := CipherProbe{
+							Name:       "Weak/Deprecated TLS 1.2 Suites (grouped)",
+							TLSVersion: "TLS 1.2",
+							Weak:       true,
+							Status:     model.ProbeInconclusive,
+							Error:      err.Error(),
+						}
+						weakProbeResult = &cp
+						return
+					}
 					cfg := &tls.Config{
 						ServerName:         serverName,
 						InsecureSkipVerify: true, //nolint:gosec
@@ -438,29 +503,47 @@ func Probe(ctx context.Context, tgt *target.Target, opts Options) (*Result, erro
 						MaxVersion:         tls.VersionTLS12,
 						CipherSuites:       weakSuites,
 					}
-					res.ConnectionCount++
-					cs, _, dialFailed, probeErr := dialTLS(ctx, tgt.Address, cfg, opts)
+					connCount.Add(1)
+					cs, _, dialFailed, probeErr := dialTLS(ctx, probeAddr, cfg, opts)
 					if probeErr == nil {
 						cInfo := cryptoalg.ClassifyCipherSuite(cs.CipherSuite)
 						cp := cipherProbeFromInfo(cInfo, "TLS 1.2")
 						cp.Status = model.ProbeSupported
-						res.CipherSuites = append(res.CipherSuites, cp)
+						weakProbeResult = &cp
 					} else {
 						status := classifyHandshakeError(ctx, dialFailed, probeErr)
 						if status == model.ProbeInconclusive {
-							res.CipherSuites = append(res.CipherSuites, CipherProbe{
+							cp := CipherProbe{
 								Name:       "Weak/Deprecated TLS 1.2 Suites (grouped)",
 								TLSVersion: "TLS 1.2",
 								Weak:       true,
 								Status:     model.ProbeInconclusive,
-								Error:      probeErr.Error(),
-							})
+								Error:      formatProbeError(ctx, dialFailed, probeErr),
+							}
+							weakProbeResult = &cp
 						}
 					}
-				}
+				})
 			}
 		}
-	} else if !tls13Supported {
+	}
+
+	probeWG.Wait()
+
+	res.KeyExchangeGroups = groupResults
+	if len(tls13Results) > 0 {
+		res.CipherSuites = append(res.CipherSuites, tls13Results...)
+	}
+	if len(tls12ModernResults) > 0 {
+		res.CipherSuites = append(res.CipherSuites, tls12ModernResults...)
+	}
+	if baselineExtra != nil {
+		res.CipherSuites = append(res.CipherSuites, *baselineExtra)
+	}
+	if weakProbeResult != nil {
+		res.CipherSuites = append(res.CipherSuites, *weakProbeResult)
+	}
+	if !tls12Supported && !tls13Supported {
 		// Legacy-only server (e.g. TLS 1.0/1.1): record the baseline negotiated suite.
 		cInfo := cryptoalg.ClassifyCipherSuite(baselineState.CipherSuite)
 		vInfo := cryptoalg.ClassifyVersion(baselineState.Version)
@@ -470,6 +553,7 @@ func Probe(ctx context.Context, tgt *target.Target, opts Options) (*Result, erro
 		res.CipherSuites = append(res.CipherSuites, cp)
 	}
 
+	res.ConnectionCount = int(connCount.Load())
 	return res, nil
 }
 
@@ -481,7 +565,7 @@ func probeGroup(
 	group tls.CurveID,
 	baseline tls.ConnectionState,
 	opts Options,
-	connCount *int,
+	connCount *atomic.Int64,
 ) GroupProbe {
 	gInfo := cryptoalg.ClassifyGroup(group)
 	gp := GroupProbe{
@@ -515,7 +599,7 @@ func probeGroup(
 		CurvePreferences:   []tls.CurveID{group},
 	}
 
-	*connCount++
+	connCount.Add(1)
 	cs, _, dialFailed, err := dialTLS(ctx, address, cfg, opts)
 	if err == nil && cs.CurveID == group {
 		gp.Status = model.ProbeSupported
@@ -525,7 +609,7 @@ func probeGroup(
 		gp.Error = fmt.Sprintf("server negotiated %s instead of %s", cryptoalg.ClassifyGroup(cs.CurveID).Name, gInfo.Name)
 	} else {
 		gp.Status = classifyHandshakeError(ctx, dialFailed, err)
-		gp.Error = err.Error()
+		gp.Error = formatProbeError(ctx, dialFailed, err)
 	}
 
 	return gp
@@ -580,8 +664,12 @@ func dialTLS(ctx context.Context, address string, cfg *tls.Config, opts Options)
 
 	peerIP := extractPeerIP(rawConn.RemoteAddr())
 
+	// Set a safety-net deadline slightly beyond probeCtx so HandshakeContext
+	// manages the handshake deadline cleanly without racing SetDeadline.
 	if dl, ok := probeCtx.Deadline(); ok {
-		_ = rawConn.SetDeadline(dl)
+		_ = rawConn.SetDeadline(dl.Add(500 * time.Millisecond))
+	} else {
+		_ = rawConn.SetDeadline(time.Now().Add(opts.Timeout + 500*time.Millisecond))
 	}
 
 	tlsConn := tls.Client(rawConn, cfg)
@@ -759,7 +847,25 @@ func classifyHandshakeError(ctx context.Context, dialFailed bool, err error) mod
 }
 
 func isConnReset(err error) bool {
-	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED)
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func formatProbeError(ctx context.Context, dialFailed bool, err error) string {
+	if err == nil {
+		return ""
+	}
+	if !dialFailed && !errors.Is(ctx.Err(), context.Canceled) && isTimeoutError(err) {
+		return "handshake timed out (server did not respond to probe)"
+	}
+	return err.Error()
 }
 
 func sleepDelay(ctx context.Context, d time.Duration) error {

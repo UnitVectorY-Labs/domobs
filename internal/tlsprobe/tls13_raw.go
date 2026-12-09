@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"syscall"
 
 	"github.com/UnitVectorY-Labs/domobs/internal/model"
 )
@@ -33,6 +34,7 @@ const (
 
 	tlsNamedGroupSecp256r1 uint16 = 0x0017
 	tlsNamedGroupSecp384r1 uint16 = 0x0018
+	tlsNamedGroupSecp521r1 uint16 = 0x0019
 	tlsNamedGroupX25519    uint16 = 0x001d
 
 	maxTLSRecordPayload    = 16384 + 256
@@ -75,10 +77,10 @@ func probeTLS13CipherSuite(
 	}
 
 	if _, err := conn.Write(clientHello); err != nil {
-		return classifyRawProbeError(probeCtx, err), err.Error()
+		return classifyRawProbeError(probeCtx, err), formatProbeError(ctx, false, err)
 	}
 
-	return readTLS13ServerResponse(probeCtx, conn, cipherSuiteID)
+	return readTLS13ServerResponse(ctx, probeCtx, conn, cipherSuiteID)
 }
 
 func buildTLS13ClientHello(serverName string, cipherSuiteID uint16) ([]byte, error) {
@@ -115,12 +117,13 @@ func buildTLS13ClientHello(serverName string, cipherSuiteID uint16) ([]byte, err
 	// 2. supported_versions = [TLS 1.3 (0x0304)]
 	appendExtension(&exts, tlsExtSupportedVersions, []byte{0x02, 0x03, 0x04})
 
-	// 3. supported_groups = [x25519, secp256r1, secp384r1]
+	// 3. supported_groups = [x25519, secp256r1, secp384r1, secp521r1]
 	var groupsData bytes.Buffer
-	appendUint16(&groupsData, 6)
+	appendUint16(&groupsData, 8)
 	appendUint16(&groupsData, tlsNamedGroupX25519)
 	appendUint16(&groupsData, tlsNamedGroupSecp256r1)
 	appendUint16(&groupsData, tlsNamedGroupSecp384r1)
+	appendUint16(&groupsData, tlsNamedGroupSecp521r1)
 	appendExtension(&exts, tlsExtSupportedGroups, groupsData.Bytes())
 
 	// 4. signature_algorithms
@@ -182,10 +185,10 @@ func buildTLS13ClientHello(serverName string, cipherSuiteID uint16) ([]byte, err
 	return rec.Bytes(), nil
 }
 
-func readTLS13ServerResponse(ctx context.Context, conn net.Conn, offeredSuite uint16) (model.ProbeStatus, string) {
+func readTLS13ServerResponse(parentCtx, probeCtx context.Context, conn net.Conn, offeredSuite uint16) (model.ProbeStatus, string) {
 	recType, payload, err := readTLSRecord(conn)
 	if err != nil {
-		return classifyRawProbeError(ctx, err), err.Error()
+		return classifyRawProbeError(probeCtx, err), formatProbeError(parentCtx, false, err)
 	}
 
 	switch recType {
@@ -214,7 +217,7 @@ func readTLS13ServerResponse(ctx context.Context, conn net.Conn, offeredSuite ui
 		for len(hsData) < msgLen {
 			nextType, nextPayload, err := readTLSRecord(conn)
 			if err != nil {
-				return classifyRawProbeError(ctx, err), err.Error()
+				return classifyRawProbeError(probeCtx, err), formatProbeError(parentCtx, false, err)
 			}
 			if nextType == tlsRecordTypeAlert && len(nextPayload) >= 2 {
 				desc := nextPayload[1]
@@ -324,7 +327,7 @@ func classifyRawProbeError(ctx context.Context, err error) model.ProbeStatus {
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return model.ProbeInconclusive
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || isConnReset(err) {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || isConnReset(err) || errors.Is(err, syscall.ECONNABORTED) {
 		return model.ProbeUnsupported
 	}
 	return model.ProbeInconclusive

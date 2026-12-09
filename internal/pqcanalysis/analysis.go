@@ -492,8 +492,8 @@ func assessCNSA2(
 func evaluateCNSA2TLSVersion(tlsRes *tlsprobe.Result) CNSA2Criterion {
 	c := CNSA2Criterion{
 		ID:          "cnsa2_tls_version",
-		Name:        "TLS Protocol Version",
-		Requirement: "TLS 1.3 (RFC 8446)",
+		Name:        "Protocol",
+		Requirement: "TLS 1.3",
 	}
 	if tlsRes == nil || len(tlsRes.Versions) == 0 {
 		c.Status = model.CriterionUnableToDetermine
@@ -563,8 +563,8 @@ func evaluateCNSA2TLSVersion(tlsRes *tlsprobe.Result) CNSA2Criterion {
 func evaluateCNSA2SymmetricCipher(tlsRes *tlsprobe.Result) CNSA2Criterion {
 	c := CNSA2Criterion{
 		ID:          "cnsa2_symmetric_cipher",
-		Name:        "TLS 1.3 Symmetric Cipher Suite",
-		Requirement: "TLS_AES_256_GCM_SHA384 (AES-256-GCM with SHA-384)",
+		Name:        "Symmetric Cipher",
+		Requirement: "TLS_AES_256_GCM_SHA384",
 	}
 	if tlsRes == nil {
 		c.Status = model.CriterionUnableToDetermine
@@ -608,10 +608,15 @@ func evaluateCNSA2SymmetricCipher(tlsRes *tlsprobe.Result) CNSA2Criterion {
 		}
 	}
 
-	if len(supportedTLS13) > 0 {
-		c.Observed = strings.Join(supportedTLS13, ", ")
-	} else {
-		c.Observed = "no TLS 1.3 cipher suites confirmed"
+	switch {
+	case aes256Status == model.ProbeSupported && len(otherTLS13Supported) == 0:
+		c.Observed = "TLS_AES_256_GCM_SHA384"
+	case aes256Status == model.ProbeSupported:
+		c.Observed = fmt.Sprintf("TLS_AES_256_GCM_SHA384 (+%d other)", len(otherTLS13Supported))
+	case len(supportedTLS13) > 0:
+		c.Observed = formatConciseList(supportedTLS13, ", ", 46)
+	default:
+		c.Observed = "none confirmed"
 	}
 
 	switch aes256Status {
@@ -647,8 +652,8 @@ func evaluateCNSA2SymmetricCipher(tlsRes *tlsprobe.Result) CNSA2Criterion {
 func evaluateCNSA2KeyExchange(tlsRes *tlsprobe.Result) CNSA2Criterion {
 	c := CNSA2Criterion{
 		ID:          "cnsa2_key_exchange",
-		Name:        "TLS Key Exchange",
-		Requirement: "ML-KEM-1024 (FIPS 203 Category 5)",
+		Name:        "Key Exchange",
+		Requirement: "ML-KEM-1024",
 	}
 	if tlsRes == nil || len(tlsRes.KeyExchangeGroups) == 0 {
 		c.Status = model.CriterionUnableToDetermine
@@ -677,9 +682,14 @@ func evaluateCNSA2KeyExchange(tlsRes *tlsprobe.Result) CNSA2Criterion {
 		}
 	}
 
-	if len(supportedAll) > 0 {
-		c.Observed = strings.Join(supportedAll, ", ")
-	} else {
+	switch {
+	case mlkem1024Status == model.ProbeSupported && len(otherSupported) == 0:
+		c.Observed = "ML-KEM-1024"
+	case mlkem1024Status == model.ProbeSupported:
+		c.Observed = fmt.Sprintf("ML-KEM-1024 (+%d other)", len(otherSupported))
+	case len(supportedAll) > 0:
+		c.Observed = formatConciseList(supportedAll, ", ", 46)
+	default:
 		c.Observed = "none confirmed"
 	}
 
@@ -722,8 +732,8 @@ func evaluateCNSA2LeafSignature(
 ) CNSA2Criterion {
 	c := CNSA2Criterion{
 		ID:          "cnsa2_leaf_signature",
-		Name:        "Leaf Certificate Key & Signature",
-		Requirement: "ML-DSA-87 (FIPS 204 Category 5)",
+		Name:        "Leaf Certificate",
+		Requirement: "ML-DSA-87",
 	}
 	if !leafObserved || chain == nil {
 		c.Status = model.CriterionUnableToDetermine
@@ -732,7 +742,7 @@ func evaluateCNSA2LeafSignature(
 		return c
 	}
 
-	c.Observed = fmt.Sprintf("key=%s, signature=%s", chain.Leaf.Algorithm, chain.Leaf.SignatureAlgorithm)
+	c.Observed = fmt.Sprintf("%s / %s", chain.Leaf.Algorithm, chain.Leaf.SignatureAlgorithm)
 	switch {
 	case leafKeyCNSA2 && leafSigCNSA2:
 		c.Status = model.CriterionMeets
@@ -753,12 +763,12 @@ func evaluateCNSA2LeafSignature(
 func evaluateCNSA2ChainSignatures(chain *CertChainPQCAssessment) CNSA2Criterion {
 	c := CNSA2Criterion{
 		ID:          "cnsa2_chain_signatures",
-		Name:        "CA Certificate Chain Signatures",
-		Requirement: "Intermediate and root CA certificates using ML-DSA-87 (FIPS 204 Category 5)",
+		Name:        "CA Chain",
+		Requirement: "ML-DSA-87",
 	}
 	if chain == nil || (len(chain.Intermediates) == 0 && len(chain.Roots) == 0) {
 		c.Status = model.CriterionUnableToDetermine
-		c.Observed = "no intermediate or root CA certificates observed"
+		c.Observed = "no CA certificates observed"
 		c.Explanation = "No intermediate or root CA certificates were observed in the presented or reconstructed chain."
 		return c
 	}
@@ -775,7 +785,7 @@ func evaluateCNSA2ChainSignatures(chain *CertChainPQCAssessment) CNSA2Criterion 
 		}
 		desc = append(desc, fmt.Sprintf("%s/%s", ca.Algorithm, ca.SignatureAlgorithm))
 	}
-	c.Observed = strings.Join(desc, "; ")
+	c.Observed = formatConciseList(desc, "; ", 46)
 
 	switch {
 	case approvedCount == len(cas):
@@ -954,4 +964,28 @@ func formatPubKeyDisplay(alg, params string) string {
 		return fmt.Sprintf("%s (%s)", alg, params)
 	}
 	return alg
+}
+
+func formatConciseList(items []string, sep string, maxLen int) string {
+	if len(items) == 0 {
+		return ""
+	}
+	full := strings.Join(items, sep)
+	if len(full) <= maxLen || len(items) == 1 {
+		return full
+	}
+	var kept []string
+	for i, item := range items {
+		candidate := append(kept, item)
+		rem := len(items) - (i + 1)
+		s := strings.Join(candidate, sep)
+		if rem > 0 {
+			s += fmt.Sprintf(" (+%d more)", rem)
+		}
+		if len(s) > maxLen && len(kept) > 0 {
+			return fmt.Sprintf("%s (+%d more)", strings.Join(kept, sep), len(items)-len(kept))
+		}
+		kept = candidate
+	}
+	return strings.Join(kept, sep)
 }

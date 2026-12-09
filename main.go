@@ -142,6 +142,7 @@ func printTLSUsage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Flags:")
 	fmt.Fprintln(w, "  --json               Output structured JSON")
+	fmt.Fprintln(w, "  --no-color           Disable ANSI color output (also honors NO_COLOR)")
 	fmt.Fprintln(w, "  --timeout duration   Per-connection timeout (default 10s)")
 }
 
@@ -153,6 +154,7 @@ func printCertUsage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Flags:")
 	fmt.Fprintln(w, "  --json               Output structured JSON")
+	fmt.Fprintln(w, "  --no-color           Disable ANSI color output (also honors NO_COLOR)")
 	fmt.Fprintln(w, "  --timeout duration   Network timeout (default 10s)")
 	fmt.Fprintln(w, "  --pem                Include PEM-encoded certificates in output")
 	fmt.Fprintln(w, "  --offline            Use cached CA bundles only; disable bundle downloads and AIA")
@@ -169,6 +171,7 @@ func printPQCUsage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Flags:")
 	fmt.Fprintln(w, "  --json               Output structured JSON")
+	fmt.Fprintln(w, "  --no-color           Disable ANSI color output (also honors NO_COLOR)")
 	fmt.Fprintln(w, "  --timeout duration   Network timeout (default 10s)")
 	fmt.Fprintln(w, "  --offline            Use cached CA bundles only; disable bundle downloads and AIA")
 	fmt.Fprintln(w, "  --refresh-bundles    Force refresh of cached Mozilla CCADB bundles")
@@ -233,6 +236,7 @@ func runTLS(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.Usage = func() { printTLSUsage(stderr) }
 
 	jsonOut := fs.Bool("json", false, "Output structured JSON")
+	noColor := fs.Bool("no-color", false, "Disable ANSI color output")
 	timeout := fs.Duration("timeout", tlsprobe.DefaultTimeout, "Per-connection timeout")
 
 	reordered := reorderArgs(args, map[string]bool{"timeout": true})
@@ -263,14 +267,15 @@ func runTLS(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	report := tlsanalysis.Analyze(res)
 	if *jsonOut {
-		if err := output.WriteJSON(stdout, report); err != nil {
+		if err := output.WriteTLSJSON(stdout, report); err != nil {
 			fmt.Fprintf(stderr, "domobs: failed to write JSON output: %v\n", err)
 			return exitRuntime
 		}
 		return exitOK
 	}
 
-	if err := output.FormatTLS(stdout, report); err != nil {
+	useColor := !*noColor && output.ShouldColorWriter(stdout)
+	if err := output.FormatTLS(stdout, report, output.Options{Color: useColor}); err != nil {
 		fmt.Fprintf(stderr, "domobs: failed to write output: %v\n", err)
 		return exitRuntime
 	}
@@ -283,6 +288,7 @@ func runCert(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.Usage = func() { printCertUsage(stderr) }
 
 	jsonOut := fs.Bool("json", false, "Output structured JSON")
+	noColor := fs.Bool("no-color", false, "Disable ANSI color output")
 	timeout := fs.Duration("timeout", tlsprobe.DefaultTimeout, "Network timeout")
 	showPEM := fs.Bool("pem", false, "Include PEM-encoded certificates in output")
 	offline := fs.Bool("offline", false, "Use cached CA bundles only")
@@ -350,14 +356,15 @@ func runCert(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	if *jsonOut {
-		if err := output.WriteJSON(stdout, report); err != nil {
+		if err := output.WriteCertJSON(stdout, report); err != nil {
 			fmt.Fprintf(stderr, "domobs: failed to write JSON output: %v\n", err)
 			return exitRuntime
 		}
 		return exitOK
 	}
 
-	if err := output.FormatCert(stdout, report, *showPEM); err != nil {
+	useColor := !*noColor && output.ShouldColorWriter(stdout)
+	if err := output.FormatCert(stdout, report, output.Options{Color: useColor, ShowPEM: *showPEM}); err != nil {
 		fmt.Fprintf(stderr, "domobs: failed to write output: %v\n", err)
 		return exitRuntime
 	}
@@ -370,6 +377,7 @@ func runPQC(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.Usage = func() { printPQCUsage(stderr) }
 
 	jsonOut := fs.Bool("json", false, "Output structured JSON")
+	noColor := fs.Bool("no-color", false, "Disable ANSI color output")
 	timeout := fs.Duration("timeout", tlsprobe.DefaultTimeout, "Network timeout")
 	offline := fs.Bool("offline", false, "Use cached CA bundles only")
 	refreshBundles := fs.Bool("refresh-bundles", false, "Force refresh of cached CA bundles")
@@ -438,14 +446,15 @@ func runPQC(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	report := pqcanalysis.Analyze(tlsRes, certRep)
 
 	if *jsonOut {
-		if err := output.WriteJSON(stdout, report); err != nil {
+		if err := output.WritePQCJSON(stdout, report); err != nil {
 			fmt.Fprintf(stderr, "domobs: failed to write JSON output: %v\n", err)
 			return exitRuntime
 		}
 		return exitOK
 	}
 
-	if err := output.FormatPQC(stdout, report); err != nil {
+	useColor := !*noColor && output.ShouldColorWriter(stdout)
+	if err := output.FormatPQC(stdout, report, output.Options{Color: useColor}); err != nil {
 		fmt.Fprintf(stderr, "domobs: failed to write output: %v\n", err)
 		return exitRuntime
 	}

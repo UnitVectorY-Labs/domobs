@@ -59,6 +59,7 @@ domobs tls [flags] <domain-or-url>
 | Flag | Type | Default | Description |
 |---|---|---|---|
 | `--json` | bool | `false` | Output structured JSON instead of plain text |
+| `--no-color` | bool | `false` | Disable ANSI color output (also honored via `NO_COLOR`) |
 | `--timeout` | duration | `10s` | Per-connection TCP dial and TLS handshake timeout (must be `> 0`) |
 
 ### `domobs cert`
@@ -70,6 +71,7 @@ domobs cert [flags] <domain-or-url>
 | Flag | Type | Default | Description |
 |---|---|---|---|
 | `--json` | bool | `false` | Output structured JSON instead of plain text |
+| `--no-color` | bool | `false` | Disable ANSI color output (also honored via `NO_COLOR`) |
 | `--timeout` | duration | `10s` | Network timeout for TLS connection, bundle downloads, and AIA fetches (must be `> 0`) |
 | `--pem` | bool | `false` | Include PEM-encoded certificates in plain-text and JSON output |
 | `--offline` | bool | `false` | Use cached CA bundles only; disables bundle downloads and AIA fetching |
@@ -86,6 +88,7 @@ domobs pqc [flags] <domain-or-url>
 | Flag | Type | Default | Description |
 |---|---|---|---|
 | `--json` | bool | `false` | Output structured JSON instead of plain text |
+| `--no-color` | bool | `false` | Disable ANSI color output (also honored via `NO_COLOR`) |
 | `--timeout` | duration | `10s` | Network timeout for TLS probes, bundle downloads, and AIA fetches (must be `> 0`) |
 | `--offline` | bool | `false` | Use cached CA bundles only; disables bundle downloads and AIA fetching |
 | `--refresh-bundles` | bool | `false` | Force re-download of cached Mozilla CCADB root and intermediate bundles |
@@ -123,13 +126,15 @@ All observation commands accept a single `<domain-or-url>` argument parsed by `i
 
 ### Human-Readable Output (Default)
 
-By default, `domobs` prints clean, plain-text Unix output to `stdout` without ANSI color codes or decorative framing, making it safe to pipe, grep, or archive in logs. Errors and usage messages are written to `stderr`.
+By default, `domobs` prints scannable, aligned tables with status checkmarks (`✓`, `~`, `✗`, `?`) and concise section takeaways to `stdout`. Errors and usage messages are written to `stderr`.
+
+- **TTY-aware ANSI color**: Color output is automatically enabled when `stdout` is attached to an interactive terminal and automatically disabled when piped or redirected to a file.
+- **Disabling color**: Pass `--no-color` to any observation subcommand or set the [`NO_COLOR`](https://no-color.org/) environment variable (any value, including empty) to force plain monochrome output.
 
 Each report clearly separates:
 - **Observations** (what the server negotiated or presented on the wire)
-- **Reconstructions / Assessments** (derived trust paths, capability summaries, and CNSA 2.0 criteria)
-- **Findings** (actionable security or configuration observations with severity, status, evidence, and remediation)
-- **Limitations** (explicit scope boundaries, unavailable bundles, or probe caveats)
+- **Reconstructions / Assessments** (derived trust paths, readiness scorecards, and CNSA 2.0 criteria)
+- **Findings** (actionable security or configuration observations with severity badges, details, and remediation guidance)
 
 ### Structured JSON Output (`--json`)
 
@@ -146,7 +151,7 @@ Passing `--json` writes a single 2-space indented JSON document to `stdout` with
 | `2` | Usage / input error | Missing or unknown subcommand, unknown flag, `--timeout <= 0`, missing/extra positional arguments, or invalid target syntax |
 
 {: .important }
-Exit code `0` indicates that the **observation succeeded**, not that the target passed all security or CNSA 2.0 checks. To enforce policy gates in CI, inspect the `--json` output (for example, `findings` severities or `cnsa2.criteria` statuses) with `jq`.
+Exit code `0` indicates that the **observation succeeded**, not that the target passed all security or CNSA 2.0 checks. To enforce policy gates in CI, inspect the `--json` output (for example, `findings` severities or `cnsa_2_0.criteria` statuses) with `jq`.
 
 ## Examples
 

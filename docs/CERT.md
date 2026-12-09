@@ -28,15 +28,16 @@ domobs cert --offline --json example.com
 
 A common source of confusion in TLS diagnostics is conflating what a server **actually sent** with what a client **reconstructed** using cached intermediates or Authority Information Access (AIA) fetching.
 
-`domobs cert` keeps these strictly separate:
+`domobs cert` keeps these strictly separate in both its aligned human-readable tables (with TTY-aware color and `✓`/`✗` status checkmarks, disableable via `--no-color` or `NO_COLOR`) and `--json` output:
 
-1. **Presented Certificate Chain (Server Order)**: Lists every certificate received in the TLS handshake in the exact order sent by the server, with position index, inferred role (`leaf`, `intermediate`, `root`), subject, issuer, serial number, SANs, validity window, public key and signature algorithms, SHA-256 fingerprint, SKI/AKI, Basic Constraints, Key Usage, Extended Key Usage, and optional PEM encoding (`--pem`).
-2. **Reconstructed Certificate Chains**: Builds all valid candidate paths from the leaf certificate upward to self-signed root CAs (or a `[MISSING ISSUER]` placeholder when an issuer cannot be found) using:
+1. **Trust**: A single-line status bar (`Valid`, `Hostname`, `Mozilla`, `System`, `Presented Chain`) with `✓`/`✗` indicators.
+2. **Presented Chain**: An aligned table of every certificate received in the TLS handshake in exact server order (`#`, `ROLE`, `SUBJECT`, `ISSUER`, `KEY`, `SIGNATURE`, `EXPIRES`), followed by compact SANs, SHA-256 fingerprints, and optional PEM blocks (`--pem`).
+3. **Reconstructed Paths**: All valid candidate paths from the leaf certificate upward to self-signed root CAs (or a missing-issuer marker when an issuer cannot be found), with `[Mozilla ✓/✗, System ✓/✗]` and `[cross-signed]` badges plus a concise takeaway line, built using:
    - Certificates presented by the server
    - Public Mozilla CCADB root and intermediate bundles
    - Safe AIA `caIssuers` fetches (when enabled and needed)
 
-Each node in a reconstructed path is tagged with its origin (`[presented]` vs. `[external: <source>]`), trust role (`[leaf]`, `[trusted anchor]`, `[untrusted candidate]`), and cross-signing group (`[cross-signed #N]`) when multiple distinct certificates share the same Subject and Subject Public Key Info (SPKI) SHA-256 hash.
+Each hop in a reconstructed path is annotated with its source (`[presented]` vs. external source name) and `[trusted]` anchor status when applicable. Bundle source details are omitted from normal output and only shown as a one-line warning if a bundle source fails to load.
 
 Reconstructed paths are deterministically sorted with complete, trusted paths first, followed by Mozilla trust, System trust, fewest external intermediates, shortest chain length, and lexicographical SHA-256 hash order.
 
@@ -64,7 +65,7 @@ Downloaded Mozilla CCADB bundles are cached on disk to keep repeated runs fast a
 - **Cached files**: `mozilla-roots.pem` and `ccadb-intermediates.csv`
 - **Cache TTL**: **7 days** (`168h`)
 - **Atomic updates**: Downloads are written to a temporary file in the cache directory and atomically renamed into place.
-- **Graceful degradation**: If a bundle download fails and a stale cached copy exists, `domobs` falls back to the cached copy and records a warning in `limitations`.
+- **Graceful degradation**: If a bundle download fails and a stale cached copy exists, `domobs` falls back to the cached copy and emits a one-line bundle source warning in human-readable output.
 
 ### Cache & Network Flags
 
@@ -96,14 +97,15 @@ Because AIA URLs come from untrusted remote certificates, `domobs` enforces stri
 
 ## Chain Reconstruction vs. Trust Validation
 
-Reconstructing a cryptographically valid path to a self-signed root does **not** imply public trust. `domobs` evaluates four distinct trust indicators in `trust`:
+Reconstructing a cryptographically valid path to a self-signed root does **not** imply public trust. `domobs` evaluates five distinct trust indicators in `trust`:
 
+- **`valid`**: Whether all certificates in the presented chain are currently within their validity period.
 - **`hostname_valid`**: Whether the leaf certificate's SANs match the target `ascii_host` (or IP address).
-- **`presented_chain_only_trusted`**: Whether the leaf certificate validates against the Mozilla or OS system root store using **only** the intermediates sent by the server.
+- **`presented_chain_trusted`**: Whether the leaf certificate validates against the Mozilla or OS system root store using **only** the intermediates sent by the server.
 - **`mozilla_trusted`**: Whether the leaf certificate validates against the Mozilla CCADB root store using presented plus reconstructed intermediates.
 - **`system_trusted`**: Whether the leaf certificate validates against the OS system root pool using presented plus reconstructed intermediates.
 
-If `presented_chain_only_trusted` is `false` while `mozilla_trusted` or `system_trusted` is `true`, the server omitted a required intermediate certificate (`CERT_MISSING_INTERMEDIATE`).
+If `presented_chain_trusted` is `false` while `mozilla_trusted` or `system_trusted` is `true`, the server omitted a required intermediate certificate (`CERT_MISSING_INTERMEDIATE`).
 
 ## Certificate Findings
 

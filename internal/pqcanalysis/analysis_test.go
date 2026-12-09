@@ -346,3 +346,60 @@ func TestAnalyzeDeduplicatesCertificateVerifyLimitation(t *testing.T) {
 		t.Errorf("expected exactly 1 CertificateVerify limitation, got %d in %q", count, report.Limitations)
 	}
 }
+
+func TestCNSA2CriteriaConciseLabels(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	tgt, _ := target.Parse("concise.example.com", 443)
+
+	tlsRes := &tlsprobe.Result{
+		Target:     tgt,
+		ObservedAt: now,
+		Versions: []tlsprobe.VersionProbe{
+			{Version: "TLS 1.3", VersionID: tls.VersionTLS13, Status: model.ProbeSupported},
+			{Version: "TLS 1.2", VersionID: tls.VersionTLS12, Status: model.ProbeSupported},
+		},
+		CipherSuites: []tlsprobe.CipherProbe{
+			{ID: tls.TLS_AES_128_GCM_SHA256, Name: "TLS_AES_128_GCM_SHA256", TLSVersion: "TLS 1.3", Status: model.ProbeSupported},
+			{ID: tls.TLS_AES_256_GCM_SHA384, Name: "TLS_AES_256_GCM_SHA384", TLSVersion: "TLS 1.3", Status: model.ProbeSupported},
+			{ID: tls.TLS_CHACHA20_POLY1305_SHA256, Name: "TLS_CHACHA20_POLY1305_SHA256", TLSVersion: "TLS 1.3", Status: model.ProbeSupported},
+		},
+		KeyExchangeGroups: []tlsprobe.GroupProbe{
+			{ID: uint16(tls.X25519MLKEM768), Name: "X25519MLKEM768", Category: cryptoalg.CategoryHybridPQ, PostQuantum: true, Status: model.ProbeSupported},
+			{ID: uint16(tls.MLKEM1024), Name: "ML-KEM-1024", Category: cryptoalg.CategoryPurePQ, PostQuantum: true, CNSA2Approved: true, Status: model.ProbeUnsupported},
+			{ID: uint16(tls.X25519), Name: "X25519", Category: cryptoalg.CategoryClassical, Status: model.ProbeSupported},
+			{ID: uint16(tls.CurveP256), Name: "P-256", Category: cryptoalg.CategoryClassical, Status: model.ProbeSupported},
+			{ID: uint16(tls.CurveP384), Name: "P-384", Category: cryptoalg.CategoryClassical, Status: model.ProbeSupported},
+			{ID: uint16(tls.CurveP521), Name: "P-521", Category: cryptoalg.CategoryClassical, Status: model.ProbeSupported},
+		},
+		CertificateAlgorithms: []tlsprobe.CertSigSummary{
+			{Position: 0, Role: "leaf", PublicKeyAlgorithm: "ECDSA", PublicKeyParameters: "P-256", SignatureAlgorithm: "ECDSA-SHA256"},
+			{Position: 1, Role: "intermediate", PublicKeyAlgorithm: "ECDSA", PublicKeyParameters: "P-256", SignatureAlgorithm: "ECDSA-SHA384"},
+			{Position: 2, Role: "root", PublicKeyAlgorithm: "ECDSA", PublicKeyParameters: "P-384", SignatureAlgorithm: "SHA256-RSA"},
+		},
+	}
+
+	report := Analyze(tlsRes, nil)
+	want := map[string][2]string{
+		"cnsa2_tls_version":      {"Protocol", "TLS 1.3"},
+		"cnsa2_symmetric_cipher": {"Symmetric Cipher", "TLS_AES_256_GCM_SHA384"},
+		"cnsa2_key_exchange":     {"Key Exchange", "ML-KEM-1024"},
+		"cnsa2_leaf_signature":   {"Leaf Certificate", "ML-DSA-87"},
+		"cnsa2_chain_signatures": {"CA Chain", "ML-DSA-87"},
+	}
+	for _, c := range report.CNSA2.Criteria {
+		exp, ok := want[c.ID]
+		if !ok {
+			t.Errorf("unexpected criterion ID %q", c.ID)
+			continue
+		}
+		if c.Name != exp[0] || c.Requirement != exp[1] {
+			t.Errorf("criterion %s = (%q, %q), want (%q, %q)", c.ID, c.Name, c.Requirement, exp[0], exp[1])
+		}
+		if len(c.Requirement) > 44 {
+			t.Errorf("criterion %s requirement too long (%d): %q", c.ID, len(c.Requirement), c.Requirement)
+		}
+		if len(c.Observed) > 48 {
+			t.Errorf("criterion %s observed too long (%d): %q", c.ID, len(c.Observed), c.Observed)
+		}
+	}
+}

@@ -20,104 +20,99 @@ Every observation subcommand (`tls`, `cert`, and `pqc`) accepts `--json` to emit
 
 ## Common Envelope & Shared Types
 
-All reports embed `model.ObservationMeta` at the top level and use a consistent `findings` array:
+All reports share a streamlined top-level envelope (`type`, `observed_at`, compact `target`, `findings`, and optional `errors`):
 
 ```json
 {
-  "observation_type": "tls | cert | pqc",
+  "type": "tls | cert | pqc",
   "observed_at": "2026-12-09T12:00:00Z",
   "target": {
-    "raw": "https://example.com:443/",
     "host": "example.com",
-    "ascii_host": "example.com",
     "port": 443,
-    "scheme": "https",
-    "path": "/",
     "address": "example.com:443",
-    "explicit_port": true,
-    "is_url": true,
-    "is_ip": false
+    "peer_ip": "93.184.216.34",
+    "alpn": "h2"
   },
   "findings": [
     {
       "id": "TLS_PQ_KEX_SUPPORTED",
       "severity": "info",
-      "status": "confirmed",
+      "scope": "tls",
       "title": "Post-quantum or hybrid post-quantum key exchange supported",
-      "explanation": "...",
-      "evidence": ["X25519MLKEM768 (hybrid_pq) [negotiated]"],
-      "remediation": "...",
-      "scope": "tls"
+      "detail": "...",
+      "remediation": "..."
     }
-  ],
-  "limitations": ["..."],
-  "errors": ["..."]
+  ]
 }
 ```
+
+- `target.peer_ip` and `target.alpn` are included when observed (for example, on `tls` scans).
+- `errors` is omitted unless non-fatal errors occurred during the observation.
 
 ### Shared Enum Values
 
 - **`severity`**: `"info"`, `"low"`, `"medium"`, `"high"`, `"critical"`
-- **`finding.status`**: `"confirmed"`, `"inconclusive"`, `"not_applicable"`
-- **`probe.status`** (`versions`, `key_exchange_groups`, `cipher_suites`): `"supported"`, `"unsupported"`, `"inconclusive"`
-- **`cnsa2.criteria[].status`**: `"meets"`, `"partially_meets"`, `"does_not_meet"`, `"not_applicable"`, `"unable_to_determine"`
+- **`status`** (`protocols`, `key_exchange`, `cipher_suites`): `"supported"`, `"unsupported"`, `"inconclusive"`
+- **`cnsa_2_0.criteria[].status`**: `"meets"`, `"partially_meets"`, `"does_not_meet"`, `"not_applicable"`, `"unable_to_determine"`
 
 ### Observations vs. Reconstructions vs. Findings
 
 The JSON schema intentionally separates raw evidence from derived conclusions:
 
-- **Direct observations**: `negotiated`, `versions`, `key_exchange_groups`, `cipher_suites`, `presented_chain`
-- **Reconstructions & summaries**: `capabilities`, `reconstructed_paths`, `trust`, `key_establishment`, `authentication`, `certificate_chain`, `cnsa2`
-- **Actionable findings**: `findings` (with stable `id`, `severity`, `status`, `evidence`, `remediation`, and `scope`)
+- **Direct observations**: `negotiated`, `protocols`, `key_exchange`, `cipher_suites`, `presented_chain`
+- **Reconstructions & assessments**: `trust`, `reconstructed_paths`, `key_establishment`, `authentication`, `certificate_chain`, `cnsa_2_0`
+- **Actionable findings**: `findings` (with stable `id`, `severity`, optional `scope`, `title`, `detail`, and optional `remediation`)
 
 ## `domobs tls --json` Schema
 
-Top-level fields (`observation_type: "tls"`):
+Top-level fields (`type: "tls"`):
 
 | Field | Type | Description |
 |---|---|---|
-| `negotiated` | object | Default baseline handshake (`version`, `version_id`, `cipher_suite`, `cipher_suite_id`, `key_exchange`, `key_exchange_id`, `key_exchange_category`, `hello_retry_request`, `alpn`, `peer_ip`, `peer_cert_count`, `leaf_signature_algorithm`, `leaf_public_key_algorithm`) |
-| `capabilities` | object | Aggregated summary (`supported_versions`, `supported_version_count`, `tls13_supported`, `deprecated_versions`, `supported_ciphers`, `supported_cipher_count`, `weak_ciphers`, `classical_groups`, `classical_group_count`, `hybrid_pq_groups`, `hybrid_pq_group_count`, `pure_pq_groups`, `pure_pq_group_count`, `pq_key_exchange_supported`) |
-| `versions` | array | Per-version probe results (`version`, `version_id`, `status`, `negotiated`, `deprecated`, `insecure`, `error`) |
-| `key_exchange_groups` | array | Per-group probe results (`id`, `name`, `iana_name`, `category`, `standard`, `post_quantum`, `cnsa2_approved`, `status`, `negotiated`, `hello_retry_request`, `error`) |
-| `cipher_suites` | array | Per-suite probe results (`id`, `name`, `tls_version`, `aead`, `forward_secrecy`, `weak`, `insecure`, `cnsa2_approved`, `status`, `negotiated`, `error`) |
-| `certificate_algorithms` | array | Per-certificate summary from the peer chain (`position`, `role`, `subject`, `signature_algorithm`, `signature_category`, `public_key_algorithm`, `public_key_parameters`, `public_key_category`) |
-| `findings` | array | Structured `Finding` objects |
-| `connection_count` | integer | Total TCP/TLS connections opened during probing |
-| `limitations` | array | Explicit observation limitations |
-| `errors` | array | Non-fatal errors collected during probing |
+| `type` | string | Always `"tls"` |
+| `observed_at` | string (RFC 3339) | UTC timestamp of the observation |
+| `target` | object | Target endpoint (`host`, `port`, `address`, optional `peer_ip`, optional `alpn`) |
+| `negotiated` | object | Default baseline handshake (`protocol`, `cipher_suite`, `key_exchange`, `key_exchange_class`, optional `hello_retry_request`) |
+| `protocols` | array | Per-version probe results (`version`, `status`, optional `default`, `deprecated`, `insecure`) |
+| `key_exchange` | array | Per-group probe results (`group`, `class`, `status`, optional `post_quantum`, `cnsa2_approved`, `default`, `hello_retry_request`) |
+| `cipher_suites` | array | Supported or inconclusive cipher suites (`protocol`, `name`, `status`, optional `default`, `aead`, `forward_secrecy`, `cnsa2_approved`, `weak`, `insecure`). Unsupported suites are omitted to keep output concise. |
+| `findings` | array | Structured finding objects (`id`, `severity`, `scope`, `title`, `detail`, `remediation`) |
+| `errors` | array | Optional non-fatal errors collected during probing |
 
 ## `domobs cert --json` Schema
 
-Top-level fields (`observation_type: "cert"`):
+Top-level fields (`type: "cert"`):
 
 | Field | Type | Description |
 |---|---|---|
-| `presented_chain` | array | Exact server-presented certificates as `CertRecord` objects (includes `pem` when `--pem` is passed) |
-| `reconstructed_paths` | array | Candidate validation paths (`path_index`, `complete`, `trusted_by_mozilla`, `trusted_by_system`, `uses_external_certs`, `has_cross_signed`, `certificates`, `missing_issuer`) |
-| `trust` | object | Trust and hostname validation summary (`mozilla_trusted`, `mozilla_error`, `system_trusted`, `system_error`, `presented_chain_only_trusted`, `hostname_valid`, `hostname_error`) |
-| `findings` | array | Structured `Finding` objects with `scope` (`presented_chain`, `reconstructed_chain`, or `both`) |
-| `bundle_sources` | array | Status of Mozilla CCADB bundle loads (`name`, `url`, `cached`, `loaded_count`, `last_updated`, `error`) |
-| `limitations` | array | Bundle warnings, AIA errors, path/AIA limits, or unavailable trust stores |
-| `errors` | array | Errors such as an empty presented chain |
+| `type` | string | Always `"cert"` |
+| `observed_at` | string (RFC 3339) | UTC timestamp of the observation |
+| `target` | object | Target endpoint (`host`, `port`, `address`) |
+| `trust` | object | Trust and hostname validation summary (`valid`, `hostname_valid`, optional `hostname_error`, `mozilla_trusted`, optional `mozilla_error`, `system_trusted`, optional `system_error`, `presented_chain_trusted`) |
+| `presented_chain` | array | Exact server-presented certificates (includes `pem` when `--pem` is passed) |
+| `reconstructed_paths` | array | Candidate validation paths (`index`, `complete`, `mozilla_trusted`, `system_trusted`, optional `uses_external_certs`, `has_cross_signed`, `missing_issuer`, and `chain`) |
+| `findings` | array | Structured finding objects with `scope` (`presented_chain`, `reconstructed_chain`, or `both`) |
+| `errors` | array | Optional errors such as an empty presented chain |
 
-Each certificate record (`CertRecord`) includes `position`, `role`, `source`, `trusted_anchor`, `subject`, `subject_cn`, `issuer`, `issuer_cn`, `serial_number`, `sans`, `not_before`, `not_after`, `validity_status`, `days_until_expiry`, `public_key_algorithm`, `public_key_parameters`, `public_key_bits`, `public_key_category`, `public_key_weak`, `signature_algorithm`, `signature_category`, `signature_weak`, `sha256_fingerprint`, `sha256_hex`, `spki_sha256_hex`, `ski`, `aki`, `basic_constraints_valid`, `is_ca`, `path_len_constraint`, `key_usage`, `ext_key_usage`, `ca_issuers_urls`, `ocsp_urls`, `crl_distribution_points`, `is_self_signed`, and optional `pem`.
+Each certificate in `presented_chain` includes `position`, `role`, `subject`, `issuer`, optional `serial_number`, optional `sans`, `not_before`, `not_after`, `validity`, `days_until_expiry`, `public_key`, `public_key_class`, `signature_algorithm`, `signature_class`, `sha256`, optional `is_ca`, optional `trusted_anchor`, and optional `pem`.
 
-Nodes in `reconstructed_paths[].certificates` extend `CertRecord` with `in_presented_chain`, `cross_signed_group`, `is_missing`, and `missing_subject`.
+Each node in `reconstructed_paths[].chain` includes `role`, `subject`, `issuer`, `sha256`, `source`, and optional boolean/group flags (`presented`, `trusted_anchor`, `cross_signed_group`, `missing`).
 
 ## `domobs pqc --json` Schema
 
-Top-level fields (`observation_type: "pqc"`):
+Top-level fields (`type: "pqc"`):
 
 | Field | Type | Description |
 |---|---|---|
-| `key_establishment` | object | `status`, `negotiated_group`, `negotiated_category`, `supported_pure_pq`, `supported_hybrid_pq`, `supported_experimental_pq`, `supported_classical`, `summary` |
-| `authentication` | object | `handshake_signature_note`, `leaf_public_key`, `leaf_public_key_category`, `leaf_signature`, `leaf_signature_category`, `quantum_resistant_auth`, `summary` |
-| `certificate_chain` | object | `overall_status`, `leaf`, `intermediates`, `roots`, `summary` (each role has `subject`, `algorithm`, `signature_algorithm`, `post_quantum`, `cnsa2_approved`, `source`) |
-| `cnsa2` | object | `policy_source`, `policy_version`, `policy_date`, `profile_reference`, `disclaimer`, `assumptions`, `criteria` (each criterion has `id`, `name`, `requirement`, `status`, `observed`, `explanation`) |
-| `findings` | array | Structured `Finding` objects |
-| `limitations` | array | Deduplicated limitations from TLS, certificate, and PQC analysis |
-| `errors` | array | Upstream errors from TLS or certificate observation |
+| `type` | string | Always `"pqc"` |
+| `observed_at` | string (RFC 3339) | UTC timestamp of the observation |
+| `target` | object | Target endpoint (`host`, `port`, `address`) |
+| `key_establishment` | object | `status`, `negotiated_group`, `negotiated_class`, optional `supported_pure_pq`, `supported_hybrid_pq`, `supported_experimental_pq`, `supported_classical`, and `summary` |
+| `authentication` | object | `quantum_resistant`, `leaf_public_key`, `leaf_signature`, and `summary` |
+| `certificate_chain` | object | `status`, `leaf`, optional `intermediates`, optional `roots`, and `summary` (each role has `subject`, `algorithm`, `signature_algorithm`, `post_quantum`, `cnsa2_approved`, optional `source`) |
+| `cnsa_2_0` | object | `policy`, `profile_reference`, and `criteria` (each criterion has `id`, `name`, `requirement`, `observed`, `status`, `explanation`) |
+| `findings` | array | Structured finding objects |
+| `errors` | array | Optional upstream errors from TLS or certificate observation |
 
 ## Scripting Examples (`jq`)
 
@@ -126,11 +121,11 @@ Check whether an endpoint supports TLS 1.3 and post-quantum key exchange:
 ```bash
 domobs tls example.com --json | jq '{
   target: .target.address,
-  negotiated_version: .negotiated.version,
+  peer_ip: .target.peer_ip,
+  negotiated_protocol: .negotiated.protocol,
   negotiated_kex: .negotiated.key_exchange,
-  tls13: .capabilities.tls13_supported,
-  pq_kex: .capabilities.pq_key_exchange_supported,
-  hybrid_groups: .capabilities.hybrid_pq_groups
+  tls13_supported: any(.protocols[]; .version == "TLS 1.3" and .status == "supported"),
+  pq_groups: [.key_exchange[] | select(.post_quantum and .status == "supported") | .group]
 }'
 ```
 
@@ -148,7 +143,7 @@ Inspect days until leaf certificate expiry and whether the presented chain alone
 domobs cert example.com --json | jq '{
   leaf_subject: .presented_chain[0].subject,
   days_until_expiry: .presented_chain[0].days_until_expiry,
-  presented_only_trusted: .trust.presented_chain_only_trusted,
+  presented_chain_trusted: .trust.presented_chain_trusted,
   mozilla_trusted: .trust.mozilla_trusted,
   reconstructed_path_count: (.reconstructed_paths | length)
 }'
@@ -157,5 +152,5 @@ domobs cert example.com --json | jq '{
 Summarize CNSA 2.0 criteria statuses for a domain:
 
 ```bash
-domobs pqc example.com --json | jq '.cnsa2.criteria[] | {id, status, observed}'
+domobs pqc example.com --json | jq '.cnsa_2_0.criteria[] | {id, name, status, observed}'
 ```

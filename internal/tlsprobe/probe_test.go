@@ -10,6 +10,8 @@ import (
 	"crypto/x509/pkix"
 	"math/big"
 	"net"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -133,6 +135,21 @@ func TestProbeTLS13Server(t *testing.T) {
 	if neg.VersionID != tls.VersionTLS13 || len(certs) != 1 {
 		t.Errorf("unexpected FetchCertificates result: neg=%+v len(certs)=%d", neg, len(certs))
 	}
+
+	// Verify no Go-internal strings leak into Limitations and Limitations is empty.
+	if len(res.Limitations) != 0 {
+		t.Errorf("expected empty Limitations, got %v", res.Limitations)
+	}
+
+	// Verify deterministic version ordering.
+	if len(res.Versions) != len(probedVersions) {
+		t.Fatalf("expected %d versions, got %d", len(probedVersions), len(res.Versions))
+	}
+	for i, ver := range probedVersions {
+		if res.Versions[i].VersionID != ver {
+			t.Errorf("Versions[%d] = 0x%04x, want 0x%04x", i, res.Versions[i].VersionID, ver)
+		}
+	}
 }
 
 func TestProbeTLS12OnlyServer(t *testing.T) {
@@ -164,6 +181,72 @@ func TestProbeTLS12OnlyServer(t *testing.T) {
 	for _, gp := range res.KeyExchangeGroups {
 		if gp.PostQuantum && gp.Status != model.ProbeUnsupported {
 			t.Errorf("expected PQ group %s unsupported on TLS 1.2-only server, got %s", gp.Name, gp.Status)
+		}
+	}
+}
+
+func TestProbeTLS13P521OnlyServer(t *testing.T) {
+	cert := generateTestCert(t)
+	addr, cleanup := startTestTLSServer(t, &tls.Config{
+		Certificates:     []tls.Certificate{cert},
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.CurveP521},
+	})
+	defer cleanup()
+
+	tgt, err := target.Parse(addr, 443)
+	if err != nil {
+		t.Fatalf("target.Parse: %v", err)
+	}
+
+	res, err := Probe(context.Background(), tgt, Options{
+		Timeout:    5 * time.Second,
+		ProbeDelay: -1,
+	})
+	if err != nil {
+		t.Fatalf("Probe failed: %v", err)
+	}
+
+	tls13SupportedCiphers := 0
+	for _, cp := range res.CipherSuites {
+		if cp.TLSVersion == "TLS 1.3" && cp.Status == model.ProbeSupported {
+			tls13SupportedCiphers++
+		}
+	}
+	if tls13SupportedCiphers != 3 {
+		t.Errorf("expected all 3 TLS 1.3 cipher suites supported on P-521-only server, got %d (suites: %+v)", tls13SupportedCiphers, res.CipherSuites)
+	}
+}
+
+func TestErrorClassificationAndFormatting(t *testing.T) {
+	ctx := context.Background()
+
+	// ECONNABORTED should be treated as unsupported in both classifiers.
+	if got := classifyHandshakeError(ctx, false, syscall.ECONNABORTED); got != model.ProbeUnsupported {
+		t.Errorf("classifyHandshakeError(ECONNABORTED) = %s, want unsupported", got)
+	}
+	if got := classifyRawProbeError(ctx, syscall.ECONNABORTED); got != model.ProbeUnsupported {
+		t.Errorf("classifyRawProbeError(ECONNABORTED) = %s, want unsupported", got)
+	}
+
+	// Post-TCP-connect timeout should produce a concise user-friendly message.
+	gotMsg := formatProbeError(ctx, false, context.DeadlineExceeded)
+	if gotMsg != "handshake timed out (server did not respond to probe)" {
+		t.Errorf("formatProbeError(timeout) = %q, want concise handshake timeout message", gotMsg)
+	}
+
+	// Dial failure should preserve the underlying error message.
+	dialMsg := formatProbeError(ctx, true, context.DeadlineExceeded)
+	if dialMsg != context.DeadlineExceeded.Error() {
+		t.Errorf("formatProbeError(dialFailed) = %q, want %q", dialMsg, context.DeadlineExceeded.Error())
+	}
+
+	// HandshakeSignatureLimitation must not leak Go internals.
+	lower := strings.ToLower(HandshakeSignatureLimitation)
+	for _, forbidden := range []string{"crypto/tls", "connectionstate", "tls.config"} {
+		if strings.Contains(lower, forbidden) {
+			t.Errorf("HandshakeSignatureLimitation leaks Go internal %q: %q", forbidden, HandshakeSignatureLimitation)
 		}
 	}
 }
