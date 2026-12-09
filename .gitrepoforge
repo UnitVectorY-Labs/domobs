@@ -1,0 +1,14 @@
+name: domobs
+default_branch: main
+config:
+  description: "Inspect TLS capabilities, X.509 certificate chains, and post-quantum readiness for a domain."
+  license: MIT
+  language: go
+  release: release-go
+  justfile: true
+  status: active
+  release_github: true
+  docs:
+    enabled: true
+    domain: domobs.unitvectorylabs.com
+  osv: sarif
